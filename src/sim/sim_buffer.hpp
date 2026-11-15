@@ -6,14 +6,21 @@
 struct RenderPlane {
     f32 prev_x, prev_y, prev_z;
     f32 x, y, z;
+    f32 prev_yaw, prev_pitch, prev_roll;
     f32 yaw, pitch, roll;
-    f32 airspeed, throttle, flaps;
+    f32 airspeed, throttle, flaps, gear, fuel;
+    f32 ground_h;  // cached terrain height beneath plane
     u8 is_player, on_ground, stalled;
 };
 
-struct RenderRing {
-    f32 x, y, z, radius;
-    u8 passed, is_next;
+struct RenderObstacle {
+    f32 x, y, z;
+    f32 ground_z;
+    f32 yaw, target_roll;
+    f32 radius, height;
+    u8 type;
+    u8 passed;
+    u8 is_next;
 };
 
 struct RenderCloud {
@@ -23,18 +30,24 @@ struct RenderCloud {
 
 struct SimSnapshot {
     u64 tick = 0;
+    f32 last_frame_dt = 0.0166667f;
     u32 plane_count = 0;
-    u32 ring_count = 0;
+    u32 obstacle_count = 0;
     u32 cloud_count = 0;
 
     RenderPlane planes[MAX_PLANES] = {};
-    RenderRing rings[MAX_RINGS] = {};
+    RenderObstacle obstacles[MAX_OBSTACLES] = {};
     RenderCloud clouds[MAX_CLOUDS] = {};
 
     f32 wind_x = 0.0f;
     f32 wind_y = 0.0f;
     u32 score = 0;
-    u32 rings_cleared = 0;
+    u32 current_gate_idx = 0;
+    u32 gates_cleared = 0;
+    u32 combo_multiplier = 1;
+    f32 combo_timer = 0.0f;
+    char stunt_callout[32] = {};
+    f32 stunt_callout_timer = 0.0f;
     char status_msg[64] = {};
 };
 

@@ -23,8 +23,16 @@ int run_native_windowed(i32 width, i32 height, bool force_sw) {
     if (!dpy) return 1;
 
     int screen = DefaultScreen(dpy);
-    int gl_attrs[] = { GLX_RGBA, GLX_DEPTH_SIZE, 24, GLX_DOUBLEBUFFER, None };
-    XVisualInfo* vi = glXChooseVisual(dpy, screen, gl_attrs);
+    int gl_attrs_msaa[] = {
+        GLX_RGBA, GLX_DEPTH_SIZE, 24, GLX_DOUBLEBUFFER,
+        GLX_SAMPLE_BUFFERS, 1, GLX_SAMPLES, 4, None
+    };
+    int gl_attrs_basic[] = { GLX_RGBA, GLX_DEPTH_SIZE, 24, GLX_DOUBLEBUFFER, None };
+
+    XVisualInfo* vi = glXChooseVisual(dpy, screen, gl_attrs_msaa);
+    if (!vi) {
+        vi = glXChooseVisual(dpy, screen, gl_attrs_basic);
+    }
 
     Window win = XCreateSimpleWindow(
         dpy, RootWindow(dpy, screen), 0, 0,
@@ -85,6 +93,8 @@ int run_native_windowed(i32 width, i32 height, bool force_sw) {
                 if (ks == XK_r || ks == XK_R) key_r = pressed;
                 if (ks == XK_F2 && pressed)
                     host.mutable_debug_flags().show_dirty_rects = !host.mutable_debug_flags().show_dirty_rects;
+                if (ks == XK_F3 && pressed)
+                    host.mutable_debug_flags().camera_follow = !host.mutable_debug_flags().camera_follow;
             }
         }
 

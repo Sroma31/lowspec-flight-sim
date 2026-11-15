@@ -27,13 +27,14 @@ target_link_libraries(render_sw PUBLIC sim_core)
 # 3. Native zero-dependency executable
 add_executable(lowspec_sim
     src/main.cpp
+    src/render/gl33/gl33_backend.cpp
     src/platform/win32_presenter.cpp
     src/platform/x11_presenter.cpp
 )
 target_link_libraries(lowspec_sim PRIVATE render_sw sim_core)
 
 if(WIN32)
-    target_link_libraries(lowspec_sim PRIVATE user32 gdi32)
+    target_link_libraries(lowspec_sim PRIVATE user32 gdi32 opengl32)
 else()
     find_package(X11 REQUIRED)
     target_include_directories(lowspec_sim PRIVATE ${X11_INCLUDE_DIR})

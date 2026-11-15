@@ -5,11 +5,11 @@ void step_subsystems_slow(SimWorld& world, f32 slow_dt) {
     PlaneSoA& p = world.planes;
     for (u32 i = 1; i < p.count; ++i) {
         if (!p.active[i]) continue;
-        f32 target_r = (i == 1) ? 430.0f : 560.0f;
+        f32 target_r = (i == 1) ? 750.0f : (i == 2 ? 1400.0f : 1900.0f);
         f32 curr_r = std::sqrt(p.x[i] * p.x[i] + p.y[i] * p.y[i]);
-        f32 radial_err = clampf((curr_r - target_r) * 0.004f, -0.25f, 0.25f);
+        f32 radial_err = clampf((curr_r - target_r) * 0.003f, -0.25f, 0.25f);
         p.roll[i] = 0.24f + radial_err;
-        p.pitch[i] = clampf(((100.0f + i * 25.0f) - p.z[i]) * 0.01f, -0.15f, 0.15f);
+        p.pitch[i] = clampf(((120.0f + i * 45.0f) - p.z[i]) * 0.01f, -0.15f, 0.15f);
     }
 
     // 2. Smooth atmospheric wind oscillation
@@ -25,9 +25,9 @@ void step_subsystems_slow(SimWorld& world, f32 slow_dt) {
         c.x[i] += world.wind_x * 1.4f * slow_dt;
         c.y[i] += world.wind_y * 1.4f * slow_dt;
 
-        if (c.x[i] > 850.0f)  { c.x[i] = -850.0f; c.prev_x[i] = c.x[i]; }
-        if (c.x[i] < -850.0f) { c.x[i] =  850.0f; c.prev_x[i] = c.x[i]; }
-        if (c.y[i] > 850.0f)  { c.y[i] = -850.0f; c.prev_y[i] = c.y[i]; }
-        if (c.y[i] < -850.0f) { c.y[i] =  850.0f; c.prev_y[i] = c.y[i]; }
+        if (c.x[i] > 2600.0f)  { c.x[i] = -2600.0f; c.prev_x[i] = c.x[i]; }
+        if (c.x[i] < -2600.0f) { c.x[i] =  2600.0f; c.prev_x[i] = c.x[i]; }
+        if (c.y[i] > 2600.0f)  { c.y[i] = -2600.0f; c.prev_y[i] = c.y[i]; }
+        if (c.y[i] < -2600.0f) { c.y[i] =  2600.0f; c.prev_y[i] = c.y[i]; }
     }
 }

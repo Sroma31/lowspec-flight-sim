@@ -1,0 +1,4 @@
+C:\Users\Samu\Desktop\lowspec-flight-sim\src\main.cpp;C:\Users\Samu\Desktop\lowspec-flight-sim\build\lowspec_sim.dir\Release\main.obj
+C:\Users\Samu\Desktop\lowspec-flight-sim\src\render\gl33\gl33_backend.cpp;C:\Users\Samu\Desktop\lowspec-flight-sim\build\lowspec_sim.dir\Release\gl33_backend.obj
+C:\Users\Samu\Desktop\lowspec-flight-sim\src\platform\win32_presenter.cpp;C:\Users\Samu\Desktop\lowspec-flight-sim\build\lowspec_sim.dir\Release\win32_presenter.obj
+C:\Users\Samu\Desktop\lowspec-flight-sim\src\platform\x11_presenter.cpp;C:\Users\Samu\Desktop\lowspec-flight-sim\build\lowspec_sim.dir\Release\x11_presenter.obj

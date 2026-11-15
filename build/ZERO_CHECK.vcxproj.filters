@@ -1,0 +1,13 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="17.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <CustomBuild Include="C:\Users\Samu\Desktop\lowspec-flight-sim\build\CMakeFiles\372be9925b92ebdd3652a19e479765ec\generate.stamp.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="CMake Rules">
+      <UniqueIdentifier>{7463F0A9-8958-38C7-97E2-AF61B8D606C0}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+</Project>

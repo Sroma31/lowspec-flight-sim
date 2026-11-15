@@ -1,5 +1,6 @@
 #ifdef _WIN32
 
+#define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <GL/gl.h>
@@ -40,6 +41,7 @@ void poll_win32_inputs(ControlInputs& in) {
     in.pitch_cmd      = (key_down(VK_DOWN) ? 1.0f : 0.0f) - (key_down(VK_UP) ? 1.0f : 0.0f);
     in.roll_cmd       = (key_down(VK_RIGHT) ? 1.0f : 0.0f) - (key_down(VK_LEFT) ? 1.0f : 0.0f);
     in.toggle_flaps   = key_down('F');
+    in.toggle_gear    = key_down('G');
     in.reset_flight   = key_down('R');
 }
 
@@ -92,7 +94,7 @@ int run_native_windowed(i32 width, i32 height, bool force_sw) {
             // Abilita V-Sync (wglSwapIntervalEXT) per fluidità senza tearing
             typedef BOOL (WINAPI* PFNWGLSWAPINTERVALEXTPROC)(int);
             auto wglSwapInterval = reinterpret_cast<PFNWGLSWAPINTERVALEXTPROC>(
-                wglGetProcAddress("wglSwapIntervalEXT"));
+                reinterpret_cast<void*>(wglGetProcAddress("wglSwapIntervalEXT")));
             if (wglSwapInterval) wglSwapInterval(1);
 
             if (gl_backend.init(width, height)) {

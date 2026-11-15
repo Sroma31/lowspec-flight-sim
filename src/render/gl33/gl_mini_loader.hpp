@@ -14,7 +14,7 @@
   #define GL_APIENTRY
 #endif
 
-// Costanti OpenGL 3.3 Core necessarie per VAO, VBO e Shader
+// OpenGL 3.3 Core constants for VAO, VBO, Shaders, Shadow FBO & Samplers
 #ifndef GL_ARRAY_BUFFER
   #define GL_ARRAY_BUFFER                   0x8892
   #define GL_STATIC_DRAW                    0x88E4
@@ -25,6 +25,16 @@
   #define GL_LINK_STATUS                    0x8B82
   #define GL_MULTISAMPLE                    0x809D
   #define GL_CLAMP_TO_EDGE                  0x812F
+#endif
+
+#ifndef GL_FRAMEBUFFER
+  #define GL_FRAMEBUFFER                    0x8D40
+  #define GL_DEPTH_ATTACHMENT               0x8D00
+  #define GL_DEPTH_COMPONENT24              0x81A6
+  #define GL_FRAMEBUFFER_COMPLETE           0x8CD5
+  #define GL_TEXTURE0                       0x84C0
+  #define GL_CLAMP_TO_BORDER                0x812D
+  #define GL_TEXTURE_BORDER_COLOR           0x1004
 #endif
 
 typedef char GLchar;
@@ -60,11 +70,19 @@ struct GL33Procs {
     void (GL_APIENTRY* DeleteProgram)(GLuint program) = nullptr;
 
     GLint (GL_APIENTRY* GetUniformLocation)(GLuint program, const GLchar* name) = nullptr;
+    void (GL_APIENTRY* Uniform1i)(GLint location, GLint v0) = nullptr;
     void (GL_APIENTRY* Uniform1f)(GLint location, GLfloat v0) = nullptr;
     void (GL_APIENTRY* Uniform2f)(GLint location, GLfloat v0, GLfloat v1) = nullptr;
     void (GL_APIENTRY* Uniform3f)(GLint location, GLfloat v0, GLfloat v1, GLfloat v2) = nullptr;
     void (GL_APIENTRY* Uniform4f)(GLint location, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3) = nullptr;
     void (GL_APIENTRY* UniformMatrix4fv)(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value) = nullptr;
+
+    void (GL_APIENTRY* ActiveTexture)(GLenum texture) = nullptr;
+    void (GL_APIENTRY* GenFramebuffers)(GLsizei n, GLuint* framebuffers) = nullptr;
+    void (GL_APIENTRY* BindFramebuffer)(GLenum target, GLuint framebuffer) = nullptr;
+    void (GL_APIENTRY* DeleteFramebuffers)(GLsizei n, const GLuint* framebuffers) = nullptr;
+    void (GL_APIENTRY* FramebufferTexture2D)(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level) = nullptr;
+    GLenum (GL_APIENTRY* CheckFramebufferStatus)(GLenum target) = nullptr;
 };
 
 inline void* load_gl_symbol(const char* name) {
@@ -105,11 +123,19 @@ inline bool load_gl33_procs(GL33Procs& gl) {
     gl.UseProgram              = reinterpret_cast<decltype(gl.UseProgram)>(load_gl_symbol("glUseProgram"));
     gl.DeleteProgram           = reinterpret_cast<decltype(gl.DeleteProgram)>(load_gl_symbol("glDeleteProgram"));
     gl.GetUniformLocation      = reinterpret_cast<decltype(gl.GetUniformLocation)>(load_gl_symbol("glGetUniformLocation"));
+    gl.Uniform1i               = reinterpret_cast<decltype(gl.Uniform1i)>(load_gl_symbol("glUniform1i"));
     gl.Uniform1f               = reinterpret_cast<decltype(gl.Uniform1f)>(load_gl_symbol("glUniform1f"));
     gl.Uniform2f               = reinterpret_cast<decltype(gl.Uniform2f)>(load_gl_symbol("glUniform2f"));
     gl.Uniform3f               = reinterpret_cast<decltype(gl.Uniform3f)>(load_gl_symbol("glUniform3f"));
     gl.Uniform4f               = reinterpret_cast<decltype(gl.Uniform4f)>(load_gl_symbol("glUniform4f"));
     gl.UniformMatrix4fv        = reinterpret_cast<decltype(gl.UniformMatrix4fv)>(load_gl_symbol("glUniformMatrix4fv"));
+
+    gl.ActiveTexture           = reinterpret_cast<decltype(gl.ActiveTexture)>(load_gl_symbol("glActiveTexture"));
+    gl.GenFramebuffers         = reinterpret_cast<decltype(gl.GenFramebuffers)>(load_gl_symbol("glGenFramebuffers"));
+    gl.BindFramebuffer         = reinterpret_cast<decltype(gl.BindFramebuffer)>(load_gl_symbol("glBindFramebuffer"));
+    gl.DeleteFramebuffers      = reinterpret_cast<decltype(gl.DeleteFramebuffers)>(load_gl_symbol("glDeleteFramebuffers"));
+    gl.FramebufferTexture2D    = reinterpret_cast<decltype(gl.FramebufferTexture2D)>(load_gl_symbol("glFramebufferTexture2D"));
+    gl.CheckFramebufferStatus  = reinterpret_cast<decltype(gl.CheckFramebufferStatus)>(load_gl_symbol("glCheckFramebufferStatus"));
 
     return gl.GenVertexArrays && gl.GenBuffers && gl.CreateShader && gl.CreateProgram && gl.UniformMatrix4fv;
 }

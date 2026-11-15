@@ -1,4 +1,8 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "gl33_backend.hpp"
+#include "../../core/terrain.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -65,6 +69,40 @@ struct Mat4 {
         return out;
     }
 
+    static Mat4 rotate_ypr(f32 yaw, f32 pitch, f32 roll_neg) {
+        f32 cy = std::cos(yaw),   sy = std::sin(yaw);
+        f32 cp = std::cos(pitch), sp = std::sin(pitch);
+        f32 cr = std::cos(roll_neg), sr = std::sin(roll_neg);
+        Mat4 out;
+        out.m[ 0] =  cy * cp;
+        out.m[ 1] =  sp;
+        out.m[ 2] = -sy * cp;
+        out.m[ 3] = 0.0f;
+        out.m[ 4] = -cy * sp * cr + sy * sr;
+        out.m[ 5] =  cp * cr;
+        out.m[ 6] =  sy * sp * cr + cy * sr;
+        out.m[ 7] = 0.0f;
+        out.m[ 8] =  cy * sp * sr + sy * cr;
+        out.m[ 9] = -cp * sr;
+        out.m[10] = -sy * sp * sr + cy * cr;
+        out.m[11] = 0.0f;
+        out.m[12] = out.m[13] = out.m[14] = 0.0f;
+        out.m[15] = 1.0f;
+        return out;
+    }
+
+    static Mat4 ortho(f32 l, f32 r, f32 b, f32 t, f32 zn, f32 zf) {
+        Mat4 out;
+        out.m[0]  =  2.0f / (r - l);
+        out.m[5]  =  2.0f / (t - b);
+        out.m[10] = -2.0f / (zf - zn);
+        out.m[12] = -(r + l) / (r - l);
+        out.m[13] = -(t + b) / (t - b);
+        out.m[14] = -(zf + zn) / (zf - zn);
+        out.m[15] = 1.0f;
+        return out;
+    }
+
     static Mat4 perspective(f32 fov_rad, f32 aspect, f32 znear, f32 zfar) {
         Mat4 out;
         f32 f = 1.0f / std::tan(fov_rad * 0.5f);
@@ -110,54 +148,6 @@ inline void sim_to_gl(f32 sx, f32 sy, f32 sz, f32& gx, f32& gy, f32& gz) {
     gz = -sy;
 }
 
-f32 island_height(f32 sx, f32 sy) {
-    if (sx >= -270.0f && sx <= 270.0f && sy >= -75.0f && sy <= 75.0f) return 0.0f;
-
-    f32 r = std::sqrt(sx * sx + sy * sy);
-    f32 coast = 710.0f + std::sin(sx * 0.008f) * 58.0f + std::cos(sy * 0.009f) * 58.0f;
-    if (r >= coast) {
-        f32 ring = std::fabs(r - 1900.0f);
-        if (ring < 480.0f) {
-            f32 ridge = std::sin(sx * 0.0045f) * std::cos(sy * 0.0045f) +
-                        std::sin((sx + sy) * 0.009f) * 0.5f;
-            if (ridge > 0.12f) {
-                return (ridge - 0.12f) * 240.0f * (1.0f - ring / 480.0f);
-            }
-        }
-        return -1.5f;
-    }
-
-    f32 inland = clampf((coast - r) / 190.0f, 0.0f, 1.0f);
-    f32 apron_clear = clampf((r - 245.0f) / 120.0f, 0.0f, 1.0f);
-    f32 hills = std::sin(sx * 0.007f) * std::cos(sy * 0.007f) +
-                std::sin((sx - sy) * 0.015f) * 0.45f;
-    f32 h = std::max(0.2f, (hills + 0.55f) * 48.0f) * inland * apron_clear;
-
-    f32 dx = sx + 220.0f;
-    f32 dy = sy + 350.0f;
-    h += std::exp(-(dx * dx + dy * dy) / (195.0f * 195.0f)) * 140.0f;
-    return h;
-}
-
-// Compute smooth terrain surface normal via central finite differences
-void island_normal_gl(f32 sx, f32 sy, f32& nx, f32& ny, f32& nz) {
-    constexpr f32 E = 6.0f;
-    f32 hx0 = island_height(sx - E, sy);
-    f32 hx1 = island_height(sx + E, sy);
-    f32 hy0 = island_height(sx, sy - E);
-    f32 hy1 = island_height(sx, sy + E);
-
-    // GL coords: gx = sx, gy = h, gz = -sy
-    f32 dh_dgx = (hx1 - hx0) / (2.0f * E);
-    f32 dh_dgz = -(hy1 - hy0) / (2.0f * E);
-
-    nx = -dh_dgx;
-    ny = 1.0f;
-    nz = -dh_dgz;
-    f32 nl = std::sqrt(nx * nx + ny * ny + nz * nz);
-    if (nl > 1e-6f) { nx /= nl; ny /= nl; nz /= nl; }
-}
-
 void push_tri(std::vector<Vertex3D>& out,
               f32 x0, f32 y0, f32 z0,
               f32 x1, f32 y1, f32 z1,
@@ -200,6 +190,127 @@ void push_box(std::vector<Vertex3D>& out,
     push_tri(out, x0, y0, z0, x0, y1, z1, x0, y1, z0, r, g, b, a);
 }
 
+void push_smooth_cylinder_y(std::vector<Vertex3D>& out,
+                            f32 cx, f32 y0, f32 y1, f32 cz,
+                            f32 r0, f32 r1, i32 segs,
+                            f32 cr, f32 cg, f32 cb, f32 ca = 1.0f) {
+    f32 dy = y1 - y0;
+    f32 dr = r0 - r1;
+    f32 slope_len = std::sqrt(dy * dy + dr * dr);
+    f32 ny = (slope_len > 1e-5f) ? (dr / slope_len) : 0.0f;
+    f32 nr = (slope_len > 1e-5f) ? (dy / slope_len) : 1.0f;
+
+    for (i32 i = 0; i < segs; ++i) {
+        f32 a0 = (2.0f * PI_F * i) / segs;
+        f32 a1 = (2.0f * PI_F * (i + 1)) / segs;
+        f32 c0 = std::cos(a0), s0 = std::sin(a0);
+        f32 c1 = std::cos(a1), s1 = std::sin(a1);
+
+        Vertex3D v00{cx + c0 * r0, y0, cz + s0 * r0, c0 * nr, ny, s0 * nr, cr, cg, cb, ca};
+        Vertex3D v10{cx + c1 * r0, y0, cz + s1 * r0, c1 * nr, ny, s1 * nr, cr, cg, cb, ca};
+        Vertex3D v11{cx + c1 * r1, y1, cz + s1 * r1, c1 * nr, ny, s1 * nr, cr, cg, cb, ca};
+        Vertex3D v01{cx + c0 * r1, y1, cz + s0 * r1, c0 * nr, ny, s0 * nr, cr, cg, cb, ca};
+
+        out.push_back(v00); out.push_back(v10); out.push_back(v11);
+        out.push_back(v00); out.push_back(v11); out.push_back(v01);
+    }
+}
+
+void push_smooth_ellipsoid(std::vector<Vertex3D>& out,
+                           f32 cx, f32 cy, f32 cz,
+                           f32 rx, f32 ry, f32 rz,
+                           i32 rings, i32 segs,
+                           f32 r_top, f32 g_top, f32 b_top,
+                           f32 r_bot, f32 g_bot, f32 b_bot,
+                           f32 alpha = 1.0f, f32 phi_max = PI_F) {
+    f32 inv_rx = 1.0f / std::max(0.01f, rx);
+    f32 inv_ry = 1.0f / std::max(0.01f, ry);
+    f32 inv_rz = 1.0f / std::max(0.01f, rz);
+
+    auto eval = [&](f32 phi, f32 theta) -> Vertex3D {
+        f32 sp = std::sin(phi), cp = std::cos(phi);
+        f32 ct = std::cos(theta), st = std::sin(theta);
+        f32 ux = sp * ct;
+        f32 uy = cp;
+        f32 uz = sp * st;
+
+        f32 nx = ux * inv_rx;
+        f32 ny = uy * inv_ry;
+        f32 nz = uz * inv_rz;
+        f32 nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+        if (nl > 1e-6f) { nx /= nl; ny /= nl; nz /= nl; }
+
+        f32 t = uy * 0.5f + 0.5f;
+        return {
+            cx + ux * rx, cy + uy * ry, cz + uz * rz,
+            nx, ny, nz,
+            lerpf(r_bot, r_top, t),
+            lerpf(g_bot, g_top, t),
+            lerpf(b_bot, b_top, t),
+            alpha
+        };
+    };
+
+    for (i32 i = 0; i < rings; ++i) {
+        f32 p0 = (phi_max * i) / rings;
+        f32 p1 = (phi_max * (i + 1)) / rings;
+        for (i32 j = 0; j < segs; ++j) {
+            f32 t0 = (2.0f * PI_F * j) / segs;
+            f32 t1 = (2.0f * PI_F * (j + 1)) / segs;
+            Vertex3D v00 = eval(p0, t0);
+            Vertex3D v10 = eval(p0, t1);
+            Vertex3D v11 = eval(p1, t1);
+            Vertex3D v01 = eval(p1, t0);
+            out.push_back(v00); out.push_back(v11); out.push_back(v10);
+            out.push_back(v00); out.push_back(v01); out.push_back(v11);
+        }
+    }
+}
+
+void push_airfoil_wing(std::vector<Vertex3D>& out,
+                       f32 root_x, f32 root_y, f32 root_z, f32 root_chord, f32 root_thick,
+                       f32 tip_x,  f32 tip_y,  f32 tip_z,  f32 tip_chord,  f32 tip_thick,
+                       f32 r_top, f32 g_top, f32 b_top,
+                       f32 r_bot, f32 g_bot, f32 b_bot) {
+    constexpr i32 N = 12;
+    const f32 px[N] = { 0.50f,  0.35f,  0.12f, -0.15f, -0.38f, -0.50f, -0.38f, -0.15f,  0.12f,  0.35f,  0.47f,  0.50f};
+    const f32 py[N] = { 0.00f,  0.42f,  0.55f,  0.40f,  0.18f,  0.00f, -0.12f, -0.24f, -0.32f, -0.26f, -0.10f,  0.00f};
+
+    auto station_vert = [&](f32 sx, f32 sy, f32 sz, f32 chord, f32 thick, i32 idx) -> Vertex3D {
+        f32 lx = px[idx];
+        f32 ly = py[idx];
+        f32 nx = (lx > 0.35f) ? (lx * 1.6f) : (lx * 0.25f);
+        f32 ny = ly * 2.2f;
+        f32 nl = std::sqrt(nx * nx + ny * ny);
+        if (nl > 1e-5f) { nx /= nl; ny /= nl; } else { ny = 1.0f; }
+
+        bool upper = (idx <= 5);
+        return {
+            sx + lx * chord, sy + ly * thick, sz,
+            nx, ny, 0.0f,
+            upper ? r_top : r_bot,
+            upper ? g_top : g_bot,
+            upper ? b_top : b_bot,
+            1.0f
+        };
+    };
+
+    for (i32 i = 0; i < N - 1; ++i) {
+        Vertex3D r0 = station_vert(root_x, root_y, root_z, root_chord, root_thick, i);
+        Vertex3D r1 = station_vert(root_x, root_y, root_z, root_chord, root_thick, i + 1);
+        Vertex3D t1 = station_vert(tip_x,  tip_y,  tip_z,  tip_chord,  tip_thick,  i + 1);
+        Vertex3D t0 = station_vert(tip_x,  tip_y,  tip_z,  tip_chord,  tip_thick,  i);
+
+        if (tip_z >= root_z) {
+            out.push_back(r0); out.push_back(t0); out.push_back(t1);
+            out.push_back(r0); out.push_back(t1); out.push_back(r1);
+        } else {
+            out.push_back(r0); out.push_back(t1); out.push_back(t0);
+            out.push_back(r0); out.push_back(r1); out.push_back(t1);
+        }
+    }
+}
+
 struct Glyph5x7 { char ch; u8 cols[5]; };
 constexpr Glyph5x7 FONT_5X7[] = {
     {' ', {0x00,0x00,0x00,0x00,0x00}}, {'-', {0x08,0x08,0x08,0x08,0x08}},
@@ -228,13 +339,54 @@ constexpr Glyph5x7 FONT_5X7[] = {
     {'Y', {0x07,0x08,0x70,0x08,0x07}}, {'Z', {0x61,0x51,0x49,0x45,0x43}}
 };
 
-const u8* lookup_glyph(char c) {
-    if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+static const u8* s_glyph_table[128] = {};
+
+static void init_glyph_table() {
+    for (auto& e : s_glyph_table) e = FONT_5X7[0].cols;
     for (const auto& g : FONT_5X7) {
-        if (g.ch == c) return g.cols;
+        u8 idx = static_cast<u8>(g.ch);
+        if (idx < 128) {
+            s_glyph_table[idx] = g.cols;
+            if (g.ch >= 'A' && g.ch <= 'Z')
+                s_glyph_table[static_cast<u8>(g.ch - 'A' + 'a')] = g.cols;
+        }
     }
-    return FONT_5X7[0].cols;
 }
+
+inline const u8* lookup_glyph(char c) {
+    u8 idx = static_cast<u8>(c);
+    return (idx < 128) ? s_glyph_table[idx] : s_glyph_table[0];
+}
+
+constexpr i32 HUD_CIRCLE_SEGS = 28;
+static f32 s_circle_cos[HUD_CIRCLE_SEGS + 1];
+static f32 s_circle_sin[HUD_CIRCLE_SEGS + 1];
+
+static void init_circle_table() {
+    for (i32 i = 0; i <= HUD_CIRCLE_SEGS; ++i) {
+        f32 a = (2.0f * PI_F * i) / HUD_CIRCLE_SEGS;
+        s_circle_cos[i] = std::cos(a);
+        s_circle_sin[i] = std::sin(a);
+    }
+}
+
+const char* VS_SHADOW_SRC = R"(
+#version 330 core
+layout(location = 0) in vec3 aPos;
+
+uniform mat4 uLightVP;
+uniform mat4 uModel;
+
+void main() {
+    gl_Position = uLightVP * uModel * vec4(aPos, 1.0);
+}
+)";
+
+const char* FS_SHADOW_SRC = R"(
+#version 330 core
+void main() {
+}
+)";
 
 const char* VS_3D_SRC = R"(
 #version 330 core
@@ -243,17 +395,20 @@ layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec4 aColor;
 
 uniform mat4 uVP;
+uniform mat4 uLightVP;
 uniform mat4 uModel;
 
 out vec3 vWorldPos;
 out vec3 vNormal;
 out vec4 vColor;
+out vec4 vLightSpacePos;
 
 void main() {
     vec4 wp = uModel * vec4(aPos, 1.0);
     vWorldPos = wp.xyz;
     vNormal = mat3(uModel) * aNormal;
     vColor = aColor;
+    vLightSpacePos = uLightVP * wp;
     gl_Position = uVP * wp;
 }
 )";
@@ -263,6 +418,7 @@ const char* FS_3D_SRC = R"(
 in vec3 vWorldPos;
 in vec3 vNormal;
 in vec4 vColor;
+in vec4 vLightSpacePos;
 
 uniform vec3 uCamPos;
 uniform vec3 uSunDir;
@@ -270,53 +426,141 @@ uniform vec3 uFogColor;
 uniform vec4 uTint;
 uniform float uTime;
 uniform float uUnlit;
+uniform sampler2D uShadowMap;
+uniform float uShadowsOn;
 
 out vec4 FragColor;
 
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float valueNoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float calcShadow(vec4 lightSpacePos, vec3 N, vec3 L) {
+    if (uShadowsOn < 0.5) return 0.0;
+    vec3 proj = lightSpacePos.xyz / lightSpacePos.w;
+    proj = proj * 0.5 + 0.5;
+    if (proj.z > 1.0 || proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0) {
+        return 0.0;
+    }
+
+    vec2 edgeDist = min(proj.xy, 1.0 - proj.xy);
+    float borderFade = smoothstep(0.0, 0.08, min(edgeDist.x, edgeDist.y));
+
+    float bias = max(0.0016 * (1.0 - dot(N, L)), 0.0004);
+    vec2 texelSize = 1.0 / vec2(textureSize(uShadowMap, 0));
+    float shadow = 0.0;
+    for (int x = -1; x <= 1; ++x) {
+        for (int y = -1; y <= 1; ++y) {
+            float pcfDepth = texture(uShadowMap, proj.xy + vec2(x, y) * texelSize).r;
+            shadow += (proj.z - bias > pcfDepth) ? 1.0 : 0.0;
+        }
+    }
+    return (shadow / 9.0) * borderFade;
+}
+
+vec3 acesToneMap(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
 void main() {
     vec3 L = normalize(uSunDir);
+    vec3 srgbAlbedo = clamp(vColor.rgb * uTint.rgb, 0.0, 1.0);
+    vec3 baseCol = pow(srgbAlbedo, vec3(2.2));
+    vec3 linearFog = pow(clamp(uFogColor, 0.0, 1.0), vec3(2.2));
 
     if (uUnlit > 0.5) {
-        // Sky dome & glowing elements with sun disc scattering
         vec3 viewDir = normalize(vWorldPos - uCamPos);
         float sunAmt = max(dot(viewDir, L), 0.0);
-        vec3 sunGlow = vec3(1.0, 0.92, 0.72) * pow(sunAmt, 32.0) * 0.55
-                     + vec3(1.0, 0.98, 0.90) * smoothstep(0.9985, 0.9996, sunAmt) * 1.4;
-        FragColor = vec4(vColor.rgb * uTint.rgb + sunGlow, vColor.a * uTint.a);
+        vec3 sunGlow = vec3(1.25, 0.95, 0.55) * pow(sunAmt, 32.0) * 0.55
+                     + vec3(1.80, 1.65, 1.35) * smoothstep(0.9985, 0.9996, sunAmt);
+        vec3 col = baseCol * 1.15 + sunGlow;
+        col = pow(acesToneMap(col), vec3(1.0 / 2.2));
+        FragColor = vec4(col, vColor.a * uTint.a);
         return;
     }
 
     vec3 N = normalize(vNormal);
     vec3 V = normalize(uCamPos - vWorldPos);
-
-    float ndotl = max(dot(N, L), 0.0);
-    // Warm-cool hemisphere + wrap diffuse lighting for smooth Three.js-style shading
-    float wrapDiff = max((dot(N, L) + 0.35) / 1.35, 0.0);
-    vec3 hemi = mix(vec3(0.26, 0.30, 0.36), vec3(0.58, 0.72, 0.90), N.y * 0.5 + 0.5);
-    vec3 baseCol = vColor.rgb * uTint.rgb;
+    float dist = length(uCamPos - vWorldPos);
+    float detailFade = 1.0 - smoothstep(180.0, 1400.0, dist);
 
     float spec = 0.0;
-    if (vWorldPos.y < -0.5 && N.y > 0.9) {
-        // Animated ocean wave sparkles & Fresnel sky reflection
-        float w1 = sin(vWorldPos.x * 0.042 + uTime * 2.2) * cos(vWorldPos.z * 0.042 - uTime * 1.7);
-        float w2 = cos((vWorldPos.x + vWorldPos.z) * 0.085 - uTime * 2.6);
-        vec3 waveN = normalize(vec3(w1 * 0.16, 1.0, w2 * 0.16));
+    float rim = 0.0;
+
+    bool isOcean = (vWorldPos.y < -1.15 && N.y > 0.92);
+
+    if (isOcean) {
+        float w1 = sin(vWorldPos.x * 0.048 + uTime * 2.1) * cos(vWorldPos.z * 0.045 - uTime * 1.6);
+        float w2 = cos((vWorldPos.x + vWorldPos.z) * 0.11 - uTime * 2.8);
+        float w3 = (valueNoise(vWorldPos.xz * 0.18 + vec2(uTime * 0.6, -uTime * 0.4)) - 0.5) * 0.5;
+        vec3 waveN = normalize(vec3((w1 + w3) * 0.18, 1.0, (w2 - w3) * 0.18));
+
         vec3 H = normalize(L + V);
-        spec = pow(max(dot(waveN, H), 0.0), 64.0) * 0.95;
-        float fresnel = pow(1.0 - max(dot(V, waveN), 0.0), 3.0);
-        baseCol = mix(baseCol + vec3(0.02, 0.07, 0.11) * w1, vec3(0.45, 0.72, 0.95), fresnel * 0.45);
+        spec = pow(max(dot(waveN, H), 0.0), 96.0) * 1.45;
+        float fresnel = pow(1.0 - max(dot(V, waveN), 0.0), 3.4);
+        vec3 deepWater = vec3(0.004, 0.042, 0.145) + vec3(0.003, 0.015, 0.032) * w1;
+        vec3 skyRefl   = vec3(0.18, 0.42, 0.78);
+        baseCol = mix(deepWater, skyRefl, fresnel * 0.48);
     } else {
+        if (detailFade > 0.01) {
+            float nCoarse = valueNoise(vWorldPos.xz * 0.055);
+            float nFine   = valueNoise(vWorldPos.xz * 0.45);
+            float micro   = (nCoarse * 0.65 + nFine * 0.35) - 0.5;
+
+            float slope = 1.0 - clamp(N.y, 0.0, 1.0);
+            float strata = sin(vWorldPos.y * 0.65 + nCoarse * 3.0) * 0.10 * smoothstep(0.18, 0.48, slope);
+
+            baseCol *= (1.0 + micro * 0.28 * detailFade + strata * detailFade);
+
+            if (vWorldPos.y >= -1.48 && vWorldPos.y <= 0.35 && N.y > 0.75 && length(vWorldPos.xz) > 680.0) {
+                float shoreT = 1.0 - smoothstep(-1.45, 0.35, vWorldPos.y);
+                float surfWave = sin(vWorldPos.y * 9.0 - uTime * 3.2 + nCoarse * 4.5);
+                float foamMask = smoothstep(0.45, 0.92, surfWave * shoreT + nFine * 0.35 * shoreT);
+                baseCol = mix(baseCol, vec3(0.76, 0.86, 0.96), foamMask * 0.65 * detailFade);
+            }
+        }
+
         vec3 H = normalize(L + V);
-        spec = pow(max(dot(N, H), 0.0), 28.0) * 0.18;
+        spec = pow(max(dot(N, H), 0.0), 40.0) * 0.24;
+        rim  = pow(1.0 - max(dot(V, N), 0.0), 3.8) * 0.08;
     }
 
-    vec3 lit = baseCol * (hemi + vec3(1.05, 0.97, 0.86) * (ndotl * 0.75 + wrapDiff * 0.25))
-             + vec3(1.0, 0.96, 0.88) * spec;
+    float ndotl = max(dot(N, L), 0.0);
+    float wrapDiff = max((dot(N, L) + 0.25) / 1.25, 0.0);
+    float shadow = calcShadow(vLightSpacePos, N, L);
+    float sunVis = 1.0 - shadow * 0.82;
 
-    float dist = length(uCamPos - vWorldPos);
-    float fogFactor = clamp((dist - 750.0) / 2900.0, 0.0, 1.0);
-    fogFactor = fogFactor * fogFactor;
-    vec3 finalCol = mix(lit, uFogColor, fogFactor);
+    vec3 hemi = mix(vec3(0.055, 0.070, 0.095), vec3(0.18, 0.28, 0.44), N.y * 0.5 + 0.5);
+    vec3 sunLight = vec3(1.55, 1.38, 1.12) * (ndotl * 0.82 + wrapDiff * 0.18) * sunVis;
+
+    vec3 lit = baseCol * (hemi + sunLight)
+             + vec3(1.15, 1.05, 0.90) * spec * sunVis
+             + vec3(0.28, 0.45, 0.75) * rim;
+
+    float heightAtten = exp(-max(vWorldPos.y, 0.0) * 0.0024);
+    float fogFactor = clamp((dist - 1650.0) / 6800.0, 0.0, 1.0);
+    fogFactor = fogFactor * fogFactor * mix(0.60, 1.0, heightAtten);
+
+    vec3 finalCol = mix(lit, linearFog, fogFactor);
+    finalCol = pow(acesToneMap(finalCol), vec3(1.0 / 2.2));
 
     FragColor = vec4(finalCol, vColor.a * uTint.a);
 }
@@ -388,9 +632,17 @@ GL33Backend::~GL33Backend() {
     destroy_mesh(mesh_sky_);
     destroy_mesh(mesh_world_);
     destroy_mesh(mesh_aircraft_);
+    destroy_mesh(mesh_prop_disc_);
+    destroy_mesh(mesh_wing_trail_);
     destroy_mesh(mesh_shadow_);
     destroy_mesh(mesh_ring_);
     destroy_mesh(mesh_cloud_);
+    destroy_mesh(mesh_arch_);
+    destroy_mesh(mesh_pylon_);
+    destroy_mesh(mesh_knife_gate_);
+    if (shadow_tex_) glDeleteTextures(1, &shadow_tex_);
+    if (shadow_fbo_ && gl_.DeleteFramebuffers) gl_.DeleteFramebuffers(1, &shadow_fbo_);
+    if (prog_shadow_) gl_.DeleteProgram(prog_shadow_);
     if (hud_vbo_) gl_.DeleteBuffers(1, &hud_vbo_);
     if (hud_vao_) gl_.DeleteVertexArrays(1, &hud_vao_);
     if (prog_3d_) gl_.DeleteProgram(prog_3d_);
@@ -423,24 +675,65 @@ void GL33Backend::destroy_mesh(MeshGL& m) {
     m = {};
 }
 
+bool GL33Backend::init_shadow_map() {
+    if (!gl_.GenFramebuffers || !gl_.BindFramebuffer || !gl_.FramebufferTexture2D ||
+        !gl_.CheckFramebufferStatus || !gl_.ActiveTexture || !gl_.Uniform1i) {
+        return false;
+    }
+
+    prog_shadow_ = compile_program(gl_, VS_SHADOW_SRC, FS_SHADOW_SRC);
+    if (!prog_shadow_) return false;
+    loc_shadow_light_vp_ = gl_.GetUniformLocation(prog_shadow_, "uLightVP");
+    loc_shadow_model_    = gl_.GetUniformLocation(prog_shadow_, "uModel");
+
+    glGenTextures(1, &shadow_tex_);
+    glBindTexture(GL_TEXTURE_2D, shadow_tex_);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, SHADOW_RES, SHADOW_RES, 0,
+                 GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+    const f32 border[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, border);
+
+    gl_.GenFramebuffers(1, &shadow_fbo_);
+    gl_.BindFramebuffer(GL_FRAMEBUFFER, shadow_fbo_);
+    gl_.FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, shadow_tex_, 0);
+    glDrawBuffer(GL_NONE);
+    glReadBuffer(GL_NONE);
+
+    GLenum status = gl_.CheckFramebufferStatus(GL_FRAMEBUFFER);
+    gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    return status == GL_FRAMEBUFFER_COMPLETE;
+}
+
 bool GL33Backend::init(i32 width, i32 height) {
     if (!load_gl33_procs(gl_)) {
         std::fprintf(stderr, "Failed to load OpenGL 3.3 procedures.\n");
         return false;
     }
 
+    init_glyph_table();
+    init_circle_table();
+
     prog_3d_ = compile_program(gl_, VS_3D_SRC, FS_3D_SRC);
     prog_2d_ = compile_program(gl_, VS_2D_SRC, FS_2D_SRC);
     if (!prog_3d_ || !prog_2d_) return false;
 
-    loc_vp_        = gl_.GetUniformLocation(prog_3d_, "uVP");
-    loc_model_     = gl_.GetUniformLocation(prog_3d_, "uModel");
-    loc_cam_pos_   = gl_.GetUniformLocation(prog_3d_, "uCamPos");
-    loc_sun_dir_   = gl_.GetUniformLocation(prog_3d_, "uSunDir");
-    loc_fog_color_ = gl_.GetUniformLocation(prog_3d_, "uFogColor");
-    loc_tint_      = gl_.GetUniformLocation(prog_3d_, "uTint");
-    loc_time_      = gl_.GetUniformLocation(prog_3d_, "uTime");
-    loc_unlit_     = gl_.GetUniformLocation(prog_3d_, "uUnlit");
+    loc_vp_         = gl_.GetUniformLocation(prog_3d_, "uVP");
+    loc_light_vp_   = gl_.GetUniformLocation(prog_3d_, "uLightVP");
+    loc_model_      = gl_.GetUniformLocation(prog_3d_, "uModel");
+    loc_cam_pos_    = gl_.GetUniformLocation(prog_3d_, "uCamPos");
+    loc_sun_dir_    = gl_.GetUniformLocation(prog_3d_, "uSunDir");
+    loc_fog_color_  = gl_.GetUniformLocation(prog_3d_, "uFogColor");
+    loc_tint_       = gl_.GetUniformLocation(prog_3d_, "uTint");
+    loc_time_       = gl_.GetUniformLocation(prog_3d_, "uTime");
+    loc_unlit_      = gl_.GetUniformLocation(prog_3d_, "uUnlit");
+    loc_shadow_map_ = gl_.GetUniformLocation(prog_3d_, "uShadowMap");
+    loc_shadows_on_ = gl_.GetUniformLocation(prog_3d_, "uShadowsOn");
 
     loc_2d_screen_ = gl_.GetUniformLocation(prog_2d_, "uScreen");
 
@@ -454,12 +747,19 @@ bool GL33Backend::init(i32 width, i32 height) {
     gl_.VertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex2D), reinterpret_cast<void*>(offsetof(Vertex2D, r)));
     gl_.BindVertexArray(0);
 
+    shadows_enabled_ = init_shadow_map();
+
     build_sky_dome();
     build_world_mesh();
     build_aircraft_mesh();
+    build_prop_disc_mesh();
+    build_wing_trail_mesh();
     build_shadow_mesh();
     build_ring_mesh();
     build_cloud_mesh();
+    build_arch_mesh();
+    build_pylon_mesh();
+    build_knife_gate_mesh();
 
     glEnable(GL_DEPTH_TEST);
     glEnable(GL_BLEND);
@@ -479,9 +779,9 @@ void GL33Backend::resize(i32 width, i32 height) {
 
 void GL33Backend::build_sky_dome() {
     std::vector<Vertex3D> v;
-    constexpr i32 RINGS = 16;
-    constexpr i32 SEGS  = 32;
-    constexpr f32 RAD   = 3400.0f;
+    constexpr i32 RINGS = 20;
+    constexpr i32 SEGS  = 40;
+    constexpr f32 RAD   = 7500.0f;
 
     auto sky_vert = [&](f32 elev, f32 azim) -> Vertex3D {
         f32 y = std::sin(elev) * RAD;
@@ -489,14 +789,13 @@ void GL33Backend::build_sky_dome() {
         f32 x = std::cos(azim) * r_horiz;
         f32 z = std::sin(azim) * r_horiz;
 
-        // Smooth atmospheric gradient from warm horizon haze to deep zenith blue
         f32 t = clampf(std::sin(elev), 0.0f, 1.0f);
-        f32 curve = std::pow(t, 0.55f);
-        f32 r = lerpf(0.76f, 0.14f, curve);
-        f32 g = lerpf(0.86f, 0.42f, curve);
-        f32 b = lerpf(0.96f, 0.84f, curve);
+        f32 curve = std::pow(t, 0.52f);
+        f32 r = lerpf(0.54f, 0.05f, curve);
+        f32 g = lerpf(0.75f, 0.25f, curve);
+        f32 b = lerpf(0.95f, 0.68f, curve);
         if (elev < 0.0f) {
-            r = 0.55f; g = 0.76f; b = 0.94f;
+            r = 0.42f; g = 0.66f; b = 0.88f;
         }
         return {x, y, z, 0.0f, 1.0f, 0.0f, r, g, b, 1.0f};
     };
@@ -520,106 +819,178 @@ void GL33Backend::build_sky_dome() {
 
 void GL33Backend::build_world_mesh() {
     std::vector<Vertex3D> verts;
-    verts.reserve(160000);
+    verts.reserve(320000);
 
-    // Higher-density smooth-normal terrain mesh (160x160 grid over 5200m)
-    constexpr i32 GRID = 160;
-    constexpr f32 HALF = 2600.0f;
-    constexpr f32 STEP = (HALF * 2.0f) / static_cast<f32>(GRID);
+    auto append_terrain_grid = [&](i32 grid, f32 half, f32 y_bias) {
+        const f32 step = (half * 2.0f) / static_cast<f32>(grid);
+        const i32 gn = grid + 1;
+        std::vector<f32> hgrid(gn * gn);
 
-    auto vert_at = [](f32 sx, f32 sy) -> Vertex3D {
-        f32 h = island_height(sx, sy);
-        f32 gx, gy, gz, nx, ny, nz;
-        sim_to_gl(sx, sy, h, gx, gy, gz);
-        island_normal_gl(sx, sy, nx, ny, nz);
-
-        f32 r, g, b;
-        if (h < -0.5f) {
-            r = 0.05f; g = 0.27f; b = 0.54f;
-            nx = 0.0f; ny = 1.0f; nz = 0.0f;
-        } else if (h < 1.2f) {
-            f32 rad = std::sqrt(sx * sx + sy * sy);
-            f32 coast = 710.0f + std::sin(sx * 0.008f) * 58.0f + std::cos(sy * 0.009f) * 58.0f;
-            if (rad > coast - 28.0f) {
-                r = 0.88f; g = 0.80f; b = 0.58f; // Sandy beach
-            } else {
-                f32 patch = std::sin(sx * 0.03f) * std::cos(sy * 0.03f) * 0.04f;
-                r = 0.21f + patch; g = 0.53f + patch; b = 0.23f;
+        for (i32 j = 0; j < gn; ++j) {
+            f32 sy = -half + j * step;
+            for (i32 i = 0; i < gn; ++i) {
+                f32 sx = -half + i * step;
+                hgrid[j * gn + i] = terrain_height_at(sx, sy);
             }
-        } else if (h < 54.0f) {
-            f32 t = h / 54.0f;
-            r = lerpf(0.20f, 0.15f, t);
-            g = lerpf(0.51f, 0.37f, t);
-            b = lerpf(0.22f, 0.17f, t);
-        } else if (h < 96.0f) {
-            r = 0.46f; g = 0.44f; b = 0.42f;
-        } else {
-            r = 0.95f; g = 0.97f; b = 1.00f;
         }
-        return {gx, gy, gz, nx, ny, nz, r, g, b, 1.0f};
+
+        auto grid_normal_gl = [&](i32 gi, i32 gj, f32& nx, f32& ny, f32& nz) {
+            i32 il = std::max(gi - 1, 0), ir = std::min(gi + 1, gn - 1);
+            i32 jl = std::max(gj - 1, 0), jr = std::min(gj + 1, gn - 1);
+            f32 dh_dgx = (hgrid[gj * gn + ir] - hgrid[gj * gn + il]) / ((ir - il) * step);
+            f32 dh_dgz = -(hgrid[jr * gn + gi] - hgrid[jl * gn + gi]) / ((jr - jl) * step);
+            nx = -dh_dgx;
+            ny = 1.0f;
+            nz = -dh_dgz;
+            f32 nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+            if (nl > 1e-6f) { nx /= nl; ny /= nl; nz /= nl; }
+        };
+
+        auto vert_at = [&](i32 gi, i32 gj) -> Vertex3D {
+            f32 sx = -half + gi * step;
+            f32 sy = -half + gj * step;
+            f32 h  = hgrid[gj * gn + gi];
+            f32 gx, gy, gz, nx, ny, nz;
+            sim_to_gl(sx, sy, h, gx, gy, gz);
+            grid_normal_gl(gi, gj, nx, ny, nz);
+
+            f32 slope = 1.0f - clampf(ny, 0.0f, 1.0f);
+            f32 r, g, b;
+            if (h < -0.5f) {
+                r = 0.03f; g = 0.22f; b = 0.48f;
+                nx = 0.0f; ny = 1.0f; nz = 0.0f;
+            } else {
+                f32 rad = std::sqrt(sx * sx + sy * sy);
+                f32 coast_zone = clampf((rad - 660.0f) / 140.0f, 0.0f, 1.0f);
+                f32 beach_t = lerpf(1.0f, clampf((h + 0.15f) / 2.2f, 0.0f, 1.0f), coast_zone);
+
+                f32 airfield_zone = 1.0f - clampf((rad - 300.0f) / 140.0f, 0.0f, 1.0f);
+                f32 mow_stripe = std::sin(sy * 0.28f) * 0.022f * airfield_zone;
+                f32 patch = std::sin(sx * 0.028f) * std::cos(sy * 0.028f) * 0.035f;
+
+                f32 grass_r = 0.14f + patch + mow_stripe * 0.6f;
+                f32 grass_g = 0.44f + patch + mow_stripe;
+                f32 grass_b = 0.15f + mow_stripe * 0.4f;
+
+                f32 elev_t = clampf(h / 72.0f, 0.0f, 1.0f);
+                grass_r = lerpf(grass_r, 0.09f, elev_t);
+                grass_g = lerpf(grass_g, 0.30f, elev_t);
+                grass_b = lerpf(grass_b, 0.11f, elev_t);
+
+                r = lerpf(0.84f, grass_r, beach_t);
+                g = lerpf(0.75f, grass_g, beach_t);
+                b = lerpf(0.50f, grass_b, beach_t);
+
+                f32 rock_t = clampf(std::max((h - 52.0f) / 30.0f, (slope - 0.22f) / 0.18f), 0.0f, 1.0f);
+                r = lerpf(r, 0.36f, rock_t);
+                g = lerpf(g, 0.34f, rock_t);
+                b = lerpf(b, 0.33f, rock_t);
+
+                f32 snow_t = clampf((h - 122.0f) / 24.0f, 0.0f, 1.0f) * clampf(1.0f - slope * 1.4f, 0.0f, 1.0f);
+                r = lerpf(r, 0.94f, snow_t);
+                g = lerpf(g, 0.96f, snow_t);
+                b = lerpf(b, 0.99f, snow_t);
+            }
+            return {gx, gy + y_bias, gz, nx, ny, nz, r, g, b, 1.0f};
+        };
+
+        for (i32 j = 0; j < grid; ++j) {
+            for (i32 i = 0; i < grid; ++i) {
+                Vertex3D v00 = vert_at(i,     j);
+                Vertex3D v10 = vert_at(i + 1, j);
+                Vertex3D v11 = vert_at(i + 1, j + 1);
+                Vertex3D v01 = vert_at(i,     j + 1);
+
+                verts.push_back(v00); verts.push_back(v10); verts.push_back(v11);
+                verts.push_back(v00); verts.push_back(v11); verts.push_back(v01);
+            }
+        }
     };
 
-    for (i32 j = 0; j < GRID; ++j) {
-        f32 sy0 = -HALF + j * STEP;
-        f32 sy1 = sy0 + STEP;
-        for (i32 i = 0; i < GRID; ++i) {
-            f32 sx0 = -HALF + i * STEP;
-            f32 sx1 = sx0 + STEP;
+    append_terrain_grid(170, 1100.0f, 0.0f);
+    append_terrain_grid(104, 5200.0f, -0.06f);
 
-            Vertex3D v00 = vert_at(sx0, sy0);
-            Vertex3D v10 = vert_at(sx1, sy0);
-            Vertex3D v11 = vert_at(sx1, sy1);
-            Vertex3D v01 = vert_at(sx0, sy1);
+    // Runway 09/27 with Concrete Shoulders & Taxiway Connectors
+    push_box(verts, 0.0f, 0.08f, 0.0f, 492.0f, 0.16f, 54.0f, 0.34f, 0.36f, 0.39f);
+    push_box(verts, 0.0f, 0.13f, 0.0f, 480.0f, 0.26f, 48.0f, 0.13f, 0.14f, 0.17f);
 
-            verts.push_back(v00); verts.push_back(v10); verts.push_back(v11);
-            verts.push_back(v00); verts.push_back(v11); verts.push_back(v01);
-        }
+    push_box(verts,    0.0f, 0.11f, -56.0f, 400.0f, 0.22f, 14.0f, 0.16f, 0.17f, 0.20f);
+    push_box(verts, -185.0f, 0.11f, -41.0f,  18.0f, 0.22f, 28.0f, 0.16f, 0.17f, 0.20f);
+    push_box(verts,  185.0f, 0.11f, -41.0f,  18.0f, 0.22f, 28.0f, 0.16f, 0.17f, 0.20f);
+    push_box(verts,    0.0f, 0.23f, -56.0f, 386.0f, 0.03f, 0.6f, 0.92f, 0.74f, 0.14f);
+    push_box(verts, -185.0f, 0.23f, -41.0f,   0.6f, 0.03f, 28.0f, 0.92f, 0.74f, 0.14f);
+    push_box(verts,  185.0f, 0.23f, -41.0f,   0.6f, 0.03f, 28.0f, 0.92f, 0.74f, 0.14f);
+
+    push_box(verts, 0.0f, 0.27f, -22.2f, 476.0f, 0.04f, 1.3f, 0.94f, 0.95f, 0.97f);
+    push_box(verts, 0.0f, 0.27f,  22.2f, 476.0f, 0.04f, 1.3f, 0.94f, 0.95f, 0.97f);
+    for (f32 rx = -195.0f; rx <= 195.0f; rx += 32.0f) {
+        push_box(verts, rx, 0.27f, 0.0f, 18.0f, 0.04f, 1.4f, 0.95f, 0.96f, 0.98f);
+    }
+    for (f32 rz = -17.0f; rz <= 17.0f; rz += 5.5f) {
+        push_box(verts, -222.0f, 0.27f, rz, 18.0f, 0.04f, 2.4f, 0.95f, 0.96f, 0.98f);
+        push_box(verts,  222.0f, 0.27f, rz, 18.0f, 0.04f, 2.4f, 0.95f, 0.96f, 0.98f);
+    }
+    for (f32 rx = -230.0f; rx <= 230.0f; rx += 46.0f) {
+        push_smooth_cylinder_y(verts, rx, 0.0f, 1.0f, -25.5f, 0.32f, 0.32f, 8, 1.0f, 0.85f, 0.35f);
+        push_smooth_cylinder_y(verts, rx, 0.0f, 1.0f,  25.5f, 0.32f, 0.32f, 8, 1.0f, 0.85f, 0.35f);
     }
 
-    // Runway 09 + taxiway + markings
-    push_box(verts, 0.0f, 0.12f, 0.0f, 460.0f, 0.24f, 52.0f, 0.17f, 0.18f, 0.21f);
-    push_box(verts, 0.0f, 0.10f, -38.0f, 240.0f, 0.20f, 14.0f, 0.20f, 0.21f, 0.24f);
-    push_box(verts, 0.0f, 0.26f, -24.0f, 456.0f, 0.05f, 1.4f, 0.94f, 0.95f, 0.97f);
-    push_box(verts, 0.0f, 0.26f,  24.0f, 456.0f, 0.05f, 1.4f, 0.94f, 0.95f, 0.97f);
-    for (f32 rx = -185.0f; rx <= 185.0f; rx += 34.0f) {
-        push_box(verts, rx, 0.26f, 0.0f, 18.0f, 0.05f, 1.6f, 0.95f, 0.96f, 0.98f);
-    }
-    for (f32 rz = -18.0f; rz <= 18.0f; rz += 6.0f) {
-        push_box(verts, -212.0f, 0.26f, rz, 16.0f, 0.05f, 2.5f, 0.95f, 0.96f, 0.98f);
-        push_box(verts,  212.0f, 0.26f, rz, 16.0f, 0.05f, 2.5f, 0.95f, 0.96f, 0.98f);
+    // Open Quonset Barnstormer Hangar
+    constexpr i32 ARCH_SEGS = 18;
+    constexpr f32 HX0 = -64.0f, HX1 = -20.0f, HCZ = -76.0f, HRAD = 15.0f;
+    push_box(verts, -16.0f, 0.09f, -72.0f, 118.0f, 0.18f, 34.0f, 0.26f, 0.28f, 0.31f);
+    for (i32 i = 0; i < ARCH_SEGS; ++i) {
+        f32 a0 = (PI_F * i) / ARCH_SEGS;
+        f32 a1 = (PI_F * (i + 1)) / ARCH_SEGS;
+        f32 y0 = std::sin(a0) * HRAD, z0 = HCZ - std::cos(a0) * HRAD;
+        f32 y1 = std::sin(a1) * HRAD, z1 = HCZ - std::cos(a1) * HRAD;
+        f32 ny0 = std::sin(a0), nz0 = -std::cos(a0);
+        f32 ny1 = std::sin(a1), nz1 = -std::cos(a1);
+
+        f32 shade = (i % 2 == 0) ? 0.78f : 0.70f;
+        Vertex3D v00{HX0, y0, z0, 0.0f, ny0, nz0, shade, shade + 0.03f, shade + 0.08f, 1.0f};
+        Vertex3D v10{HX1, y0, z0, 0.0f, ny0, nz0, shade, shade + 0.03f, shade + 0.08f, 1.0f};
+        Vertex3D v11{HX1, y1, z1, 0.0f, ny1, nz1, shade, shade + 0.03f, shade + 0.08f, 1.0f};
+        Vertex3D v01{HX0, y1, z1, 0.0f, ny1, nz1, shade, shade + 0.03f, shade + 0.08f, 1.0f};
+        verts.push_back(v00); verts.push_back(v10); verts.push_back(v11);
+        verts.push_back(v00); verts.push_back(v11); verts.push_back(v01);
+
+        Vertex3D iv00{HX0, y0, z0, 0.0f, -ny0, -nz0, shade * 0.72f, (shade + 0.03f) * 0.72f, (shade + 0.08f) * 0.72f, 1.0f};
+        Vertex3D iv10{HX1, y0, z0, 0.0f, -ny0, -nz0, shade * 0.72f, (shade + 0.03f) * 0.72f, (shade + 0.08f) * 0.72f, 1.0f};
+        Vertex3D iv11{HX1, y1, z1, 0.0f, -ny1, -nz1, shade * 0.72f, (shade + 0.03f) * 0.72f, (shade + 0.08f) * 0.72f, 1.0f};
+        Vertex3D iv01{HX0, y1, z1, 0.0f, -ny1, -nz1, shade * 0.72f, (shade + 0.03f) * 0.72f, (shade + 0.08f) * 0.72f, 1.0f};
+        verts.push_back(iv00); verts.push_back(iv11); verts.push_back(iv10);
+        verts.push_back(iv00); verts.push_back(iv01); verts.push_back(iv11);
     }
 
-    // Airport Hangar & Control Tower
-    push_box(verts, -40.0f, 8.0f, -64.0f, 42.0f, 16.0f, 26.0f, 0.74f, 0.78f, 0.84f);
-    push_box(verts, -40.0f, 16.6f, -64.0f, 44.0f, 1.4f, 28.0f, 0.16f, 0.44f, 0.78f);
-    push_box(verts, 25.0f, 15.0f, -62.0f, 10.0f, 30.0f, 10.0f, 0.86f, 0.88f, 0.90f);
-    push_box(verts, 25.0f, 32.5f, -62.0f, 15.0f, 5.5f, 15.0f, 0.18f, 0.58f, 0.86f);
-    push_box(verts, 25.0f, 36.2f, -62.0f, 17.0f, 1.8f, 17.0f, 0.90f, 0.24f, 0.22f);
-    push_box(verts, 25.0f, 42.0f, -62.0f, 0.8f, 10.0f, 0.8f, 0.94f, 0.26f, 0.26f);
+    // Airfield Control Tower
+    constexpr f32 TX = 26.0f, TZ = -72.0f;
+    push_smooth_cylinder_y(verts, TX, -1.0f, 28.0f, TZ, 5.4f, 4.2f, 16, 0.86f, 0.88f, 0.90f);
+    push_smooth_cylinder_y(verts, TX, 28.0f, 34.0f, TZ, 4.6f, 7.2f, 16, 0.14f, 0.52f, 0.86f);
+    push_smooth_cylinder_y(verts, TX, 34.0f, 35.8f, TZ, 7.8f, 7.4f, 16, 0.88f, 0.22f, 0.20f);
+    push_smooth_ellipsoid(verts, TX, 36.2f, TZ, 2.4f, 2.2f, 2.4f, 8, 14, 0.96f, 0.97f, 0.99f, 0.82f, 0.85f, 0.90f);
+    push_smooth_cylinder_y(verts, TX + 3.5f, 35.8f, 44.0f, TZ, 0.25f, 0.12f, 8, 0.92f, 0.22f, 0.22f);
 
-    // 3D Pine Trees
-    for (i32 k = 0; k < 240; ++k) {
+    // Pine Trees
+    for (i32 k = 0; k < 420; ++k) {
         f32 a = static_cast<f32>(k) * 2.39996f;
-        f32 rad = 265.0f + static_cast<f32>((k * 73) % 380);
+        f32 rad = 285.0f + static_cast<f32>((k * 73) % 860);
         f32 sx = std::cos(a) * rad;
         f32 sy = std::sin(a) * rad;
-        if (sx >= -285.0f && sx <= 285.0f && sy >= -95.0f && sy <= 95.0f) continue;
+        if (sx >= -310.0f && sx <= 310.0f && sy >= -115.0f && sy <= 115.0f) continue;
 
-        f32 h = island_height(sx, sy);
-        if (h < 0.5f || h > 55.0f) continue;
+        f32 h = terrain_height_at(sx, sy);
+        if (h < 1.2f || h > 72.0f) continue;
 
         f32 gx, gy, gz;
         sim_to_gl(sx, sy, h, gx, gy, gz);
-        f32 th = 9.0f + static_cast<f32>(k % 6);
+        f32 th = 9.5f + static_cast<f32>(k % 6);
         f32 tw = th * 0.42f;
 
-        push_box(verts, gx, gy + 1.5f, gz, 1.1f, 3.0f, 1.1f, 0.36f, 0.24f, 0.14f);
-        f32 y_base = gy + 2.6f;
-        f32 y_top  = gy + 2.6f + th;
-        push_tri(verts, gx - tw, y_base, gz + tw, gx + tw, y_base, gz + tw, gx, y_top, gz, 0.12f, 0.40f, 0.16f);
-        push_tri(verts, gx + tw, y_base, gz + tw, gx + tw, y_base, gz - tw, gx, y_top, gz, 0.10f, 0.34f, 0.14f);
-        push_tri(verts, gx + tw, y_base, gz - tw, gx - tw, y_base, gz - tw, gx, y_top, gz, 0.11f, 0.37f, 0.15f);
-        push_tri(verts, gx - tw, y_base, gz - tw, gx - tw, y_base, gz + tw, gx, y_top, gz, 0.14f, 0.44f, 0.18f);
+        push_smooth_cylinder_y(verts, gx, gy - 1.8f, gy + 3.2f, gz, 0.72f, 0.50f, 8, 0.30f, 0.19f, 0.11f);
+        push_smooth_cylinder_y(verts, gx, gy + 2.6f, gy + 2.6f + th * 0.48f, gz, tw, tw * 0.45f, 12, 0.08f, 0.31f, 0.12f);
+        push_smooth_cylinder_y(verts, gx, gy + 2.6f + th * 0.34f, gy + 2.6f + th * 0.76f, gz, tw * 0.78f, tw * 0.28f, 12, 0.10f, 0.36f, 0.14f);
+        push_smooth_cylinder_y(verts, gx, gy + 2.6f + th * 0.62f, gy + 2.6f + th, gz, tw * 0.52f, 0.05f, 12, 0.12f, 0.41f, 0.16f);
     }
 
     mesh_world_ = upload_mesh(verts);
@@ -627,92 +998,195 @@ void GL33Backend::build_world_mesh() {
 
 void GL33Backend::build_aircraft_mesh() {
     std::vector<Vertex3D> v;
-    // Sleek sculpted fuselage + nose cone + tail cone
-    push_box(v, 0.0f, 0.0f, 0.0f, 9.5f, 1.45f, 1.65f, 0.95f, 0.97f, 1.0f);
-    push_tri(v, 4.75f,  0.72f,  0.82f,  8.8f, -0.1f, 0.0f,  4.75f,  0.72f, -0.82f, 0.97f, 0.98f, 1.0f);
-    push_tri(v, 4.75f, -0.72f, -0.82f,  8.8f, -0.1f, 0.0f,  4.75f, -0.72f,  0.82f, 0.78f, 0.82f, 0.88f);
-    push_tri(v, 4.75f, -0.72f,  0.82f,  8.8f, -0.1f, 0.0f,  4.75f,  0.72f,  0.82f, 0.88f, 0.91f, 0.96f);
-    push_tri(v, 4.75f,  0.72f, -0.82f,  8.8f, -0.1f, 0.0f,  4.75f, -0.72f, -0.82f, 0.88f, 0.91f, 0.96f);
 
-    push_tri(v, -4.75f,  0.72f, -0.82f, -8.8f, 0.25f, 0.0f, -4.75f,  0.72f,  0.82f, 0.93f, 0.95f, 0.99f);
-    push_tri(v, -4.75f, -0.72f,  0.82f, -8.8f, 0.25f, 0.0f, -4.75f, -0.72f, -0.82f, 0.72f, 0.76f, 0.82f);
-    push_tri(v, -4.75f,  0.72f,  0.82f, -8.8f, 0.25f, 0.0f, -4.75f, -0.72f,  0.82f, 0.85f, 0.88f, 0.93f);
-    push_tri(v, -4.75f, -0.72f, -0.82f, -8.8f, 0.25f, 0.0f, -4.75f,  0.72f, -0.82f, 0.85f, 0.88f, 0.93f);
+    struct Station { f32 x, y_off, ry, rz, r, g, b; };
+    const Station stations[] = {
+        {  8.65f, -0.08f, 0.04f, 0.04f, 0.88f, 0.18f, 0.20f },
+        {  8.15f, -0.08f, 0.34f, 0.36f, 0.90f, 0.20f, 0.22f },
+        {  7.20f, -0.05f, 0.62f, 0.68f, 0.95f, 0.97f, 1.00f },
+        {  5.40f, -0.02f, 0.78f, 0.86f, 0.96f, 0.98f, 1.00f },
+        {  3.40f,  0.02f, 0.86f, 0.94f, 0.96f, 0.98f, 1.00f },
+        {  1.20f,  0.04f, 0.88f, 0.96f, 0.95f, 0.97f, 1.00f },
+        { -1.20f,  0.05f, 0.82f, 0.88f, 0.94f, 0.96f, 0.99f },
+        { -3.40f,  0.08f, 0.68f, 0.72f, 0.93f, 0.95f, 0.98f },
+        { -5.60f,  0.14f, 0.50f, 0.52f, 0.92f, 0.94f, 0.98f },
+        { -7.50f,  0.20f, 0.32f, 0.34f, 0.12f, 0.42f, 0.86f },
+        { -8.70f,  0.24f, 0.12f, 0.12f, 0.12f, 0.42f, 0.86f }
+    };
+    constexpr i32 NUM_ST = static_cast<i32>(sizeof(stations) / sizeof(stations[0]));
+    constexpr i32 RAD_SEGS = 24;
 
-    // Tinted glass canopy
-    push_box(v, 1.4f, 1.02f, 0.0f, 3.6f, 0.82f, 1.12f, 0.14f, 0.56f, 0.88f);
+    for (i32 s = 0; s < NUM_ST - 1; ++s) {
+        const Station& a = stations[s];
+        const Station& b = stations[s + 1];
+        f32 dx = b.x - a.x;
+        f32 dry = b.ry - a.ry;
+        f32 slope_tilt = (std::fabs(dx) > 1e-4f) ? (-dry / dx) : 0.0f;
 
-    // Swept main wings + blue racing stripes + wingtip nav lights
-    push_box(v, 0.3f, 0.05f, 0.0f, 3.1f, 0.22f, 16.8f, 0.93f, 0.96f, 0.99f);
-    push_box(v, -0.2f, 0.18f, -5.6f, 2.3f, 0.06f, 2.4f, 0.12f, 0.46f, 0.88f);
-    push_box(v, -0.2f, 0.18f,  5.6f, 2.3f, 0.06f, 2.4f, 0.12f, 0.46f, 0.88f);
-    // Red (left/-Z) and Green (right/+Z) wingtip beacons
-    push_box(v, 0.3f, 0.08f, -8.5f, 0.6f, 0.26f, 0.4f, 0.96f, 0.18f, 0.18f);
-    push_box(v, 0.3f, 0.08f,  8.5f, 0.6f, 0.26f, 0.4f, 0.18f, 0.94f, 0.32f);
+        for (i32 j = 0; j < RAD_SEGS; ++j) {
+            f32 t0 = (2.0f * PI_F * j) / RAD_SEGS;
+            f32 t1 = (2.0f * PI_F * (j + 1)) / RAD_SEGS;
+            f32 c0 = std::cos(t0), s0 = std::sin(t0);
+            f32 c1 = std::cos(t1), s1 = std::sin(t1);
 
-    // Horizontal & vertical tail stabilizers
-    push_box(v, -7.2f, 0.3f, 0.0f, 1.8f, 0.18f, 5.8f, 0.88f, 0.91f, 0.95f);
-    push_box(v, -7.0f, 1.8f, 0.0f, 2.1f, 2.8f, 0.22f, 0.12f, 0.46f, 0.88f);
+            auto make_v = [&](const Station& st, f32 ct, f32 st_sin) -> Vertex3D {
+                f32 nx = slope_tilt;
+                f32 ny = st_sin;
+                f32 nz = ct;
+                f32 nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+                if (nl > 1e-5f) { nx /= nl; ny /= nl; nz /= nl; }
 
-    // Exhaust nozzles
-    push_box(v, -5.2f, -0.1f, -0.45f, 1.2f, 0.55f, 0.55f, 0.16f, 0.18f, 0.22f);
-    push_box(v, -5.2f, -0.1f,  0.45f, 1.2f, 0.55f, 0.55f, 0.16f, 0.18f, 0.22f);
+                f32 cr = st.r, cg = st.g, cb = st.b;
+                if (st_sin < -0.35f) {
+                    cr *= 0.80f; cg *= 0.84f; cb *= 0.92f;
+                } else if (std::fabs(st_sin) < 0.14f && st.x < 6.8f && st.x > -7.2f) {
+                    cr = 0.12f; cg = 0.44f; cb = 0.88f;
+                }
+                return {st.x, st.y_off + st_sin * st.ry, ct * st.rz, nx, ny, nz, cr, cg, cb, 1.0f};
+            };
+
+            Vertex3D v00 = make_v(a, c0, s0);
+            Vertex3D v10 = make_v(a, c1, s1);
+            Vertex3D v11 = make_v(b, c1, s1);
+            Vertex3D v01 = make_v(b, c0, s0);
+
+            v.push_back(v00); v.push_back(v11); v.push_back(v10);
+            v.push_back(v00); v.push_back(v01); v.push_back(v11);
+        }
+    }
+
+    push_smooth_ellipsoid(v, 8.65f, -0.08f, 0.0f, 0.85f, 0.32f, 0.32f, 8, 16,
+                          0.92f, 0.20f, 0.20f, 0.72f, 0.14f, 0.16f);
+
+    push_smooth_ellipsoid(v, 1.45f, 0.76f, 0.0f, 2.35f, 0.62f, 0.66f, 10, 20,
+                          0.18f, 0.64f, 0.94f, 0.06f, 0.28f, 0.56f, 0.95f, PI_F * 0.55f);
+
+    // Swept Airfoil Wings
+    push_airfoil_wing(v, 0.65f, 0.04f, 0.82f, 2.85f, 0.44f,
+                         0.20f, 0.24f, 4.60f, 2.15f, 0.32f,
+                         0.95f, 0.97f, 1.00f, 0.80f, 0.84f, 0.90f);
+    push_airfoil_wing(v, 0.20f, 0.24f, 4.60f, 2.15f, 0.32f,
+                        -0.35f, 0.46f, 8.60f, 1.25f, 0.18f,
+                         0.92f, 0.95f, 0.99f, 0.78f, 0.82f, 0.88f);
+    push_airfoil_wing(v, 0.65f, 0.04f, -0.82f, 2.85f, 0.44f,
+                         0.20f, 0.24f, -4.60f, 2.15f, 0.32f,
+                         0.95f, 0.97f, 1.00f, 0.80f, 0.84f, 0.90f);
+    push_airfoil_wing(v, 0.20f, 0.24f, -4.60f, 2.15f, 0.32f,
+                        -0.35f, 0.46f, -8.60f, 1.25f, 0.18f,
+                         0.92f, 0.95f, 0.99f, 0.78f, 0.82f, 0.88f);
+
+    // Wingtip Fairings & Nav Lights
+    push_smooth_ellipsoid(v, -0.35f, 0.46f, -8.65f, 0.68f, 0.14f, 0.24f, 6, 12,
+                          0.98f, 0.18f, 0.18f, 0.75f, 0.10f, 0.10f);
+    push_smooth_ellipsoid(v, -0.35f, 0.46f,  8.65f, 0.68f, 0.14f, 0.24f, 6, 12,
+                          0.18f, 0.94f, 0.32f, 0.10f, 0.70f, 0.22f);
+
+    // Horizontal Stabilizers & Vertical Tail Fin
+    push_airfoil_wing(v, -7.20f, 0.26f,  0.22f, 1.55f, 0.22f,
+                         -7.65f, 0.32f,  3.10f, 0.85f, 0.12f,
+                          0.92f, 0.95f, 0.99f, 0.78f, 0.82f, 0.88f);
+    push_airfoil_wing(v, -7.20f, 0.26f, -0.22f, 1.55f, 0.22f,
+                         -7.65f, 0.32f, -3.10f, 0.85f, 0.12f,
+                          0.92f, 0.95f, 0.99f, 0.78f, 0.82f, 0.88f);
+
+    push_tri(v, -5.80f, 0.35f,  0.10f, -8.10f, 0.35f,  0.08f, -8.35f, 2.85f, 0.0f, 0.12f, 0.44f, 0.88f);
+    push_tri(v, -5.80f, 0.35f,  0.10f, -8.35f, 2.85f,  0.00f, -7.20f, 2.85f, 0.0f, 0.14f, 0.48f, 0.92f);
+    push_tri(v, -8.10f, 0.35f, -0.08f, -5.80f, 0.35f, -0.10f, -8.35f, 2.85f, 0.0f, 0.12f, 0.44f, 0.88f);
+    push_tri(v, -8.35f, 2.85f,  0.00f, -5.80f, 0.35f, -0.10f, -7.20f, 2.85f, 0.0f, 0.14f, 0.48f, 0.92f);
+    push_tri(v, -5.80f, 0.35f,  0.10f, -7.20f, 2.85f,  0.00f, -5.80f, 0.35f, -0.10f, 0.94f, 0.96f, 0.99f);
+
+    // Fixed Tricycle Landing Gear
+    push_smooth_cylinder_y(v,  5.6f, -0.95f, -0.35f,  0.0f, 0.08f, 0.08f, 8, 0.32f, 0.35f, 0.39f);
+    push_smooth_cylinder_y(v, -0.4f, -0.95f, -0.25f, -1.6f, 0.09f, 0.09f, 8, 0.32f, 0.35f, 0.39f);
+    push_smooth_cylinder_y(v, -0.4f, -0.95f, -0.25f,  1.6f, 0.09f, 0.09f, 8, 0.32f, 0.35f, 0.39f);
+    push_smooth_ellipsoid(v,  5.6f, -0.92f,  0.0f, 0.24f, 0.24f, 0.12f, 6, 10, 0.14f, 0.15f, 0.17f, 0.08f, 0.09f, 0.10f);
+    push_smooth_ellipsoid(v, -0.4f, -0.90f, -1.6f, 0.28f, 0.28f, 0.14f, 6, 10, 0.14f, 0.15f, 0.17f, 0.08f, 0.09f, 0.10f);
+    push_smooth_ellipsoid(v, -0.4f, -0.90f,  1.6f, 0.28f, 0.28f, 0.14f, 6, 10, 0.14f, 0.15f, 0.17f, 0.08f, 0.09f, 0.10f);
 
     mesh_aircraft_ = upload_mesh(v);
 }
 
+void GL33Backend::build_prop_disc_mesh() {
+    std::vector<Vertex3D> v;
+    constexpr i32 SEGS = 28;
+    constexpr f32 RAD = 1.24f;
+    constexpr f32 PX = 8.92f;
+    constexpr f32 PY = -0.08f;
+
+    for (i32 i = 0; i < SEGS; ++i) {
+        f32 a0 = (2.0f * PI_F * i) / SEGS;
+        f32 a1 = (2.0f * PI_F * (i + 1)) / SEGS;
+        f32 alpha_edge = (i % 3 == 0) ? 0.42f : 0.14f;
+        Vertex3D c {PX, PY, 0.0f, 1.0f, 0.0f, 0.0f, 0.85f, 0.88f, 0.92f, 0.50f};
+        Vertex3D p0{PX, PY + std::sin(a0) * RAD, std::cos(a0) * RAD, 1.0f, 0.0f, 0.0f, 0.88f, 0.90f, 0.94f, alpha_edge};
+        Vertex3D p1{PX, PY + std::sin(a1) * RAD, std::cos(a1) * RAD, 1.0f, 0.0f, 0.0f, 0.88f, 0.90f, 0.94f, alpha_edge};
+        v.push_back(c); v.push_back(p0); v.push_back(p1);
+        v.push_back(c); v.push_back(p1); v.push_back(p0);
+    }
+    mesh_prop_disc_ = upload_mesh(v);
+}
+
+void GL33Backend::build_wing_trail_mesh() {
+    std::vector<Vertex3D> v;
+    const f32 z_sides[2] = {-8.62f, 8.62f};
+    for (int s = 0; s < 2; ++s) {
+        f32 wz = z_sides[s];
+        v.push_back({-0.6f, 0.46f, wz - 0.18f, 0.0f, 1.0f, 0.0f, 0.96f, 0.98f, 1.0f, 0.65f});
+        v.push_back({-0.6f, 0.46f, wz + 0.18f, 0.0f, 1.0f, 0.0f, 0.96f, 0.98f, 1.0f, 0.65f});
+        v.push_back({-22.0f, 0.52f, wz,        0.0f, 1.0f, 0.0f, 0.96f, 0.98f, 1.0f, 0.00f});
+
+        v.push_back({-0.6f, 0.30f, wz, 0.0f, 0.0f, 1.0f, 0.96f, 0.98f, 1.0f, 0.65f});
+        v.push_back({-0.6f, 0.62f, wz, 0.0f, 0.0f, 1.0f, 0.96f, 0.98f, 1.0f, 0.65f});
+        v.push_back({-22.0f, 0.52f, wz, 0.0f, 0.0f, 1.0f, 0.96f, 0.98f, 1.0f, 0.00f});
+    }
+    mesh_wing_trail_ = upload_mesh(v);
+}
+
 void GL33Backend::build_shadow_mesh() {
     std::vector<Vertex3D> v;
-    // Aircraft-shaped dark ground shadow
-    push_tri(v,  8.5f, 0.0f,  0.0f, -8.0f, 0.0f, -1.4f, -8.0f, 0.0f,  1.4f, 0.04f, 0.06f, 0.08f, 0.48f);
-    push_tri(v,  1.6f, 0.0f,  0.0f, -1.6f, 0.0f, -8.4f, -1.6f, 0.0f,  8.4f, 0.04f, 0.06f, 0.08f, 0.48f);
-    push_tri(v, -6.2f, 0.0f,  0.0f, -8.2f, 0.0f, -2.9f, -8.2f, 0.0f,  2.9f, 0.04f, 0.06f, 0.08f, 0.48f);
+    push_tri(v,  8.5f, 0.0f,  0.0f, -8.0f, 0.0f, -1.4f, -8.0f, 0.0f,  1.4f, 0.02f, 0.03f, 0.04f, 0.52f);
+    push_tri(v,  1.6f, 0.0f,  0.0f, -1.6f, 0.0f, -8.6f, -1.6f, 0.0f,  8.6f, 0.02f, 0.03f, 0.04f, 0.52f);
+    push_tri(v, -6.2f, 0.0f,  0.0f, -8.2f, 0.0f, -3.0f, -8.2f, 0.0f,  3.0f, 0.02f, 0.03f, 0.04f, 0.52f);
     mesh_shadow_ = upload_mesh(v);
 }
 
 void GL33Backend::build_ring_mesh() {
     std::vector<Vertex3D> v;
-    constexpr i32 SEGS = 36;
-    constexpr f32 R_MAJ = 1.0f;
-    constexpr f32 R_MIN = 0.08f;
-
-    for (i32 i = 0; i < SEGS; ++i) {
-        f32 a0 = (2.0f * PI_F * i) / SEGS;
-        f32 a1 = (2.0f * PI_F * (i + 1)) / SEGS;
-        f32 cy0 = std::cos(a0) * R_MAJ, cz0 = std::sin(a0) * R_MAJ;
-        f32 cy1 = std::cos(a1) * R_MAJ, cz1 = std::sin(a1) * R_MAJ;
-
-        for (i32 j = 0; j < 10; ++j) {
-            f32 b0 = (2.0f * PI_F * j) / 10.0f;
-            f32 b1 = (2.0f * PI_F * (j + 1)) / 10.0f;
-
-            auto pt = [&](f32 a, f32 cy, f32 cz, f32 b, f32& ox, f32& oy, f32& oz) {
-                f32 r = R_MAJ + std::cos(b) * R_MIN;
-                ox = std::sin(b) * R_MIN;
-                oy = std::cos(a) * r;
-                oz = std::sin(a) * r;
-            };
-
-            f32 x00, y00, z00, x10, y10, z10, x11, y11, z11, x01, y01, z01;
-            pt(a0, cy0, cz0, b0, x00, y00, z00);
-            pt(a1, cy1, cz1, b0, x10, y10, z10);
-            pt(a1, cy1, cz1, b1, x11, y11, z11);
-            pt(a0, cy0, cz0, b1, x01, y01, z01);
-
-            push_tri(v, x00, y00, z00, x10, y10, z10, x11, y11, z11, 1.0f, 1.0f, 1.0f, 0.92f);
-            push_tri(v, x00, y00, z00, x11, y11, z11, x01, y01, z01, 1.0f, 1.0f, 1.0f, 0.92f);
-        }
-    }
+    push_tri(v, 0,0,0, 0,0,0, 0,0,0, 1,1,1, 0);
     mesh_ring_ = upload_mesh(v);
 }
 
 void GL33Backend::build_cloud_mesh() {
     std::vector<Vertex3D> v;
-    push_box(v,  0.0f,  0.0f,  0.0f, 26.0f, 7.5f, 18.0f, 0.96f, 0.98f, 1.0f, 0.86f);
-    push_box(v, -9.0f, -1.2f,  4.0f, 16.0f, 5.5f, 14.0f, 0.92f, 0.95f, 0.99f, 0.82f);
-    push_box(v, 10.0f, -1.0f, -3.0f, 17.0f, 6.0f, 15.0f, 0.94f, 0.97f, 1.0f, 0.82f);
-    push_box(v,  1.0f,  3.2f,  1.0f, 14.0f, 5.0f, 11.0f, 0.99f, 0.99f, 1.0f, 0.88f);
+    push_smooth_ellipsoid(v,  0.0f,  0.5f,  0.0f, 13.0f, 5.2f, 9.5f, 10, 16,
+                          1.00f, 1.00f, 1.00f, 0.84f, 0.89f, 0.95f, 0.90f);
+    push_smooth_ellipsoid(v, -8.5f, -0.8f,  3.5f,  9.2f, 4.0f, 7.5f, 9, 14,
+                          0.98f, 0.99f, 1.00f, 0.82f, 0.88f, 0.94f, 0.88f);
+    push_smooth_ellipsoid(v,  9.0f, -0.6f, -2.5f,  9.8f, 4.3f, 8.0f, 9, 14,
+                          0.99f, 0.99f, 1.00f, 0.83f, 0.88f, 0.94f, 0.88f);
+    push_smooth_ellipsoid(v,  1.2f,  3.2f,  0.8f,  7.5f, 3.8f, 6.2f, 8, 14,
+                          1.00f, 1.00f, 1.00f, 0.88f, 0.92f, 0.97f, 0.92f);
+    push_smooth_ellipsoid(v, -3.5f, -1.2f, -4.5f,  7.8f, 3.4f, 6.5f, 8, 12,
+                          0.97f, 0.98f, 1.00f, 0.81f, 0.87f, 0.93f, 0.86f);
     mesh_cloud_ = upload_mesh(v);
+}
+
+void GL33Backend::build_arch_mesh() {
+    std::vector<Vertex3D> v;
+    push_tri(v, 0,0,0, 0,0,0, 0,0,0, 1,1,1, 0);
+    mesh_arch_ = upload_mesh(v);
+}
+
+void GL33Backend::build_pylon_mesh() {
+    std::vector<Vertex3D> v;
+    push_tri(v, 0,0,0, 0,0,0, 0,0,0, 1,1,1, 0);
+    mesh_pylon_ = upload_mesh(v);
+}
+
+void GL33Backend::build_knife_gate_mesh() {
+    std::vector<Vertex3D> v;
+    push_tri(v, 0,0,0, 0,0,0, 0,0,0, 1,1,1, 0);
+    mesh_knife_gate_ = upload_mesh(v);
 }
 
 void GL33Backend::draw_mesh(const MeshGL& m, const f32* model_mat4,
@@ -720,6 +1194,12 @@ void GL33Backend::draw_mesh(const MeshGL& m, const f32* model_mat4,
     gl_.UniformMatrix4fv(loc_model_, 1, GL_FALSE, model_mat4);
     gl_.Uniform4f(loc_tint_, tint_r, tint_g, tint_b, alpha);
     gl_.Uniform1f(loc_unlit_, unlit);
+    gl_.BindVertexArray(m.vao);
+    glDrawArrays(GL_TRIANGLES, 0, m.vertex_count);
+}
+
+void GL33Backend::draw_shadow_caster(const MeshGL& m, const f32* model_mat4) {
+    gl_.UniformMatrix4fv(loc_shadow_model_, 1, GL_FALSE, model_mat4);
     gl_.BindVertexArray(m.vao);
     glDrawArrays(GL_TRIANGLES, 0, m.vertex_count);
 }
@@ -732,6 +1212,8 @@ void GL33Backend::render(const SimSnapshot& snap,
 
     hud_tris_.clear();
     hud_lines_.clear();
+    hud_tris_.reserve(4096);
+    hud_lines_.reserve(192);
 
     f32 sx = 0.0f, sy = 0.0f, sz = 0.0f;
     f32 yaw = 0.0f, pitch = 0.0f, roll = 0.0f;
@@ -742,9 +1224,9 @@ void GL33Backend::render(const SimSnapshot& snap,
         sx = lerpf(pl.prev_x, pl.x, alpha);
         sy = lerpf(pl.prev_y, pl.y, alpha);
         sz = lerpf(pl.prev_z, pl.z, alpha);
-        yaw = pl.yaw;
-        pitch = pl.pitch;
-        roll = pl.roll;
+        yaw = lerp_angle(pl.prev_yaw, pl.yaw, alpha);
+        pitch = lerpf(pl.prev_pitch, pl.pitch, alpha);
+        roll = lerp_angle(pl.prev_roll, pl.roll, alpha);
         airspeed = pl.airspeed;
         throttle = pl.throttle;
     }
@@ -752,74 +1234,154 @@ void GL33Backend::render(const SimSnapshot& snap,
     f32 px, py, pz;
     sim_to_gl(sx, sy, sz, px, py, pz);
 
+    const f32 sun_dx = 0.58f, sun_dy = 0.62f, sun_dz = -0.52f;
+    const f32 sun_len = std::sqrt(sun_dx * sun_dx + sun_dy * sun_dy + sun_dz * sun_dz);
+    const f32 ldir_x = sun_dx / sun_len;
+    const f32 ldir_y = sun_dy / sun_len;
+    const f32 ldir_z = sun_dz / sun_len;
+
+    Mat4 light_vp = Mat4::identity();
+    if (shadows_enabled_) {
+        constexpr f32 SHADOW_RADIUS = 850.0f;
+        f32 lx = px + ldir_x * 950.0f;
+        f32 ly = py + ldir_y * 950.0f;
+        f32 lz = pz + ldir_z * 950.0f;
+        Mat4 light_view = Mat4::look_at(lx, ly, lz, px, py, pz, 0.0f, 1.0f, 0.0f);
+        Mat4 light_proj = Mat4::ortho(-SHADOW_RADIUS, SHADOW_RADIUS,
+                                      -SHADOW_RADIUS, SHADOW_RADIUS,
+                                      50.0f, 2200.0f);
+        light_vp = Mat4::mul(light_proj, light_view);
+
+        // --- PASS 1: Directional Shadow Map ---
+        gl_.BindFramebuffer(GL_FRAMEBUFFER, shadow_fbo_);
+        glViewport(0, 0, SHADOW_RES, SHADOW_RES);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(2.5f, 4.0f);
+
+        gl_.UseProgram(prog_shadow_);
+        gl_.UniformMatrix4fv(loc_shadow_light_vp_, 1, GL_FALSE, light_vp.m);
+
+        Mat4 id = Mat4::identity();
+        draw_shadow_caster(mesh_world_, id.m);
+
+        for (u32 i = 0; i < snap.plane_count; ++i) {
+            const RenderPlane& pl = snap.planes[i];
+            f32 asx = lerpf(pl.prev_x, pl.x, alpha);
+            f32 asy = lerpf(pl.prev_y, pl.y, alpha);
+            f32 asz = lerpf(pl.prev_z, pl.z, alpha);
+            f32 ayaw = lerp_angle(pl.prev_yaw, pl.yaw, alpha);
+            f32 apitch = lerpf(pl.prev_pitch, pl.pitch, alpha);
+            f32 aroll = lerp_angle(pl.prev_roll, pl.roll, alpha);
+            f32 apx, apy, apz;
+            sim_to_gl(asx, asy, asz + 1.05f, apx, apy, apz);
+            Mat4 model = Mat4::mul(Mat4::translate(apx, apy, apz),
+                                   Mat4::rotate_ypr(ayaw, apitch, -aroll));
+            draw_shadow_caster(mesh_aircraft_, model.m);
+        }
+
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, width_, height_);
+    }
+
+    // --- PASS 2: Main 3D Scene ---
+    f32 raw_dt = (snap.last_frame_dt > 0.0001f)
+               ? snap.last_frame_dt
+               : static_cast<f32>(telemetry.last_frame_ms * 0.001);
+    f32 frame_dt = clampf(raw_dt, 0.001f, 0.05f);
+    f32 cam_blend  = 1.0f - std::exp(-13.5f * frame_dt);
+    f32 roll_blend = 1.0f - std::exp(-9.0f * frame_dt);
+
     f32 fwd_x = std::cos(yaw) * std::cos(pitch);
     f32 fwd_y = std::sin(pitch);
     f32 fwd_z = -std::sin(yaw) * std::cos(pitch);
 
-    // Spring-damped chase camera for fluid Three.js-like motion
     f32 cam_dist = 22.0f + (airspeed * 0.07f);
     f32 desired_cam_x = px - fwd_x * cam_dist;
-    f32 desired_cam_y = std::max(2.5f, py - fwd_y * cam_dist + 5.2f);
+    f32 desired_cam_y = py - fwd_y * cam_dist + 4.8f;
     f32 desired_cam_z = pz - fwd_z * cam_dist;
+
+    f32 raw_cam_ground = std::max(-1.0f, snap.plane_count > 0 ? snap.planes[0].ground_h : 0.0f);
+    smooth_cam_ground_ = cam_init_ ? lerpf(smooth_cam_ground_, raw_cam_ground, 0.08f) : raw_cam_ground;
+    desired_cam_y = std::max(smooth_cam_ground_ + 2.4f, desired_cam_y);
+
+    // sin(roll) is continuous across +-180 deg during inverted flight and loops
+    f32 target_roll_hint = std::sin(roll) * 0.28f;
 
     if (!cam_init_) {
         smooth_cam_x_ = desired_cam_x;
         smooth_cam_y_ = desired_cam_y;
         smooth_cam_z_ = desired_cam_z;
-        smooth_roll_  = roll * 0.35f;
+        smooth_roll_  = target_roll_hint;
         cam_init_ = true;
     } else {
-        smooth_cam_x_ = lerpf(smooth_cam_x_, desired_cam_x, 0.22f);
-        smooth_cam_y_ = lerpf(smooth_cam_y_, desired_cam_y, 0.22f);
-        smooth_cam_z_ = lerpf(smooth_cam_z_, desired_cam_z, 0.22f);
-        smooth_roll_  = lerpf(smooth_roll_, roll * 0.35f, 0.14f);
+        smooth_cam_x_ = lerpf(smooth_cam_x_, desired_cam_x, cam_blend);
+        smooth_cam_y_ = lerpf(smooth_cam_y_, desired_cam_y, cam_blend);
+        smooth_cam_z_ = lerpf(smooth_cam_z_, desired_cam_z, cam_blend);
+        smooth_roll_  = lerpf(smooth_roll_,  target_roll_hint, roll_blend);
     }
+
+    f32 time_sec = (static_cast<f32>(snap.tick) + alpha) * 0.0166667f;
+    f32 shake_amp = (snap.plane_count > 0 && snap.planes[0].stalled)
+                  ? 0.14f
+                  : clampf((airspeed - 52.0f) * 0.0022f, 0.0f, 0.05f);
+    f32 shake_y = std::sin(time_sec * 47.0f) * shake_amp;
+    f32 shake_x = std::cos(time_sec * 39.0f) * shake_amp * 0.7f;
 
     f32 target_x = px + fwd_x * 20.0f;
     f32 target_y = py + fwd_y * 20.0f + 1.0f;
     f32 target_z = pz + fwd_z * 20.0f;
 
+    // Singularity-safe camera up vector even when flying straight up/down at +-90 deg
     f32 right_x = std::sin(yaw);
     f32 right_z = std::cos(yaw);
-    f32 up_x = right_x * std::sin(smooth_roll_);
+    f32 up_x = right_x * smooth_roll_ - fwd_x * 0.14f * fwd_y;
     f32 up_y = std::cos(smooth_roll_);
-    f32 up_z = right_z * std::sin(smooth_roll_);
+    f32 up_z = right_z * smooth_roll_ - fwd_z * 0.14f * fwd_y;
 
-    // Dynamic FOV widens slightly with airspeed for strong sense of speed
     f32 fov_deg = clampf(56.0f + airspeed * 0.22f, 56.0f, 72.0f);
     Mat4 proj = Mat4::perspective(fov_deg * (PI_F / 180.0f),
                                   static_cast<f32>(width_) / static_cast<f32>(height_),
-                                  1.0f, 4500.0f);
-    Mat4 view = Mat4::look_at(smooth_cam_x_, smooth_cam_y_, smooth_cam_z_,
+                                  1.0f, 9500.0f);
+    Mat4 view = Mat4::look_at(smooth_cam_x_ + shake_x, smooth_cam_y_ + shake_y, smooth_cam_z_,
                               target_x, target_y, target_z, up_x, up_y, up_z);
     Mat4 vp = Mat4::mul(proj, view);
 
-    glClearColor(0.76f, 0.86f, 0.96f, 1.0f);
+    glClearColor(0.54f, 0.75f, 0.95f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     gl_.UseProgram(prog_3d_);
     gl_.UniformMatrix4fv(loc_vp_, 1, GL_FALSE, vp.m);
+    gl_.UniformMatrix4fv(loc_light_vp_, 1, GL_FALSE, light_vp.m);
     gl_.Uniform3f(loc_cam_pos_, smooth_cam_x_, smooth_cam_y_, smooth_cam_z_);
-    gl_.Uniform3f(loc_sun_dir_, 0.58f, 0.62f, -0.52f);
-    gl_.Uniform3f(loc_fog_color_, 0.76f, 0.86f, 0.96f);
-    gl_.Uniform1f(loc_time_, static_cast<f32>(snap.tick) * 0.0166667f);
+    gl_.Uniform3f(loc_sun_dir_, ldir_x, ldir_y, ldir_z);
+    gl_.Uniform3f(loc_fog_color_, 0.54f, 0.75f, 0.95f);
+    gl_.Uniform1f(loc_time_, time_sec);
+    gl_.Uniform1f(loc_shadows_on_, shadows_enabled_ ? 1.0f : 0.0f);
 
-    // 1. Render Sky Dome centered on camera (unlit atmospheric gradient + sun)
+    if (shadows_enabled_) {
+        gl_.ActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, shadow_tex_);
+        gl_.Uniform1i(loc_shadow_map_, 0);
+    }
+
+    // 1. Atmospheric Sky Dome
     glDisable(GL_DEPTH_TEST);
     Mat4 sky_model = Mat4::translate(smooth_cam_x_, smooth_cam_y_, smooth_cam_z_);
     draw_mesh(mesh_sky_, sky_model.m, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f);
     glEnable(GL_DEPTH_TEST);
 
-    // 2. Render World Terrain, Runway, Tower & Trees
+    // 2. Island Terrain, Runway, Quonset Hangar, Control Tower & Forest
     Mat4 id = Mat4::identity();
     draw_mesh(mesh_world_, id.m, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f);
 
-    // 3. Render Dynamic Ground Shadow beneath Player Aircraft
+    // 3. Soft Ground Contact Shadow beneath player aircraft
     if (snap.plane_count > 0) {
-        f32 ground_h = std::max(0.0f, island_height(sx, sy));
+        f32 ground_h = std::max(-1.45f, snap.planes[0].ground_h);
         f32 alt_above = std::max(0.0f, sz - ground_h);
         f32 sh_scale = clampf(1.0f / (1.0f + alt_above * 0.015f), 0.25f, 1.0f);
-        f32 sh_alpha = clampf(0.55f / (1.0f + alt_above * 0.012f), 0.08f, 0.55f);
+        f32 sh_alpha = clampf(0.50f / (1.0f + alt_above * 0.014f), 0.06f, 0.50f);
 
         Mat4 sh_model = Mat4::mul(
             Mat4::translate(px, ground_h + 0.35f, pz),
@@ -827,20 +1389,21 @@ void GL33Backend::render(const SimSnapshot& snap,
         draw_mesh(mesh_shadow_, sh_model.m, 1.0f, 1.0f, 1.0f, sh_alpha, 1.0f);
     }
 
-    // 4. Render Player & AI Aircraft
+    // 4. Player & AI Airshow Aircraft + Spinning Prop Disc + Airshow Smoke Trails
     for (u32 i = 0; i < snap.plane_count; ++i) {
         const RenderPlane& pl = snap.planes[i];
         f32 asx = lerpf(pl.prev_x, pl.x, alpha);
         f32 asy = lerpf(pl.prev_y, pl.y, alpha);
         f32 asz = lerpf(pl.prev_z, pl.z, alpha);
+        f32 ayaw = lerp_angle(pl.prev_yaw, pl.yaw, alpha);
+        f32 apitch = lerpf(pl.prev_pitch, pl.pitch, alpha);
+        f32 aroll = lerp_angle(pl.prev_roll, pl.roll, alpha);
+
         f32 apx, apy, apz;
         sim_to_gl(asx, asy, asz + 1.05f, apx, apy, apz);
 
         Mat4 m_t = Mat4::translate(apx, apy, apz);
-        Mat4 m_y = Mat4::rotate_y(pl.yaw);
-        Mat4 m_p = Mat4::rotate_z(pl.pitch);
-        Mat4 m_r = Mat4::rotate_x(-pl.roll);
-        Mat4 model = Mat4::mul(m_t, Mat4::mul(m_y, Mat4::mul(m_p, m_r)));
+        Mat4 model = Mat4::mul(m_t, Mat4::rotate_ypr(ayaw, apitch, -aroll));
 
         if (pl.is_player) {
             if (pl.stalled) draw_mesh(mesh_aircraft_, model.m, 1.0f, 0.42f, 0.42f, 1.0f, 0.0f);
@@ -848,26 +1411,28 @@ void GL33Backend::render(const SimSnapshot& snap,
         } else {
             draw_mesh(mesh_aircraft_, model.m, 1.0f, 0.68f, 0.35f, 1.0f, 0.0f);
         }
+
+        // Spinning translucent propeller disc (windmills/stops when fuel reaches 0%)
+        glDepthMask(GL_FALSE);
+        bool engine_running = (!pl.is_player) || (pl.fuel > 0.001f);
+        f32 prop_spin = engine_running ? (time_sec * (14.0f + pl.throttle * 42.0f)) : 0.35f;
+        Mat4 prop_model = Mat4::mul(model, Mat4::rotate_x(prop_spin));
+        f32 prop_alpha = engine_running
+                       ? clampf(0.32f + pl.throttle * 0.45f, 0.25f, 0.78f)
+                       : 0.14f;
+        draw_mesh(mesh_prop_disc_, prop_model.m, 1.0f, 1.0f, 1.0f, prop_alpha, 1.0f);
+
+        // Airshow wingtip smoke trails when airborne
+        f32 trail_strength = pl.on_ground
+                           ? 0.0f
+                           : clampf(0.28f + pl.throttle * 0.35f + std::fabs(std::sin(aroll)) * 0.25f, 0.25f, 0.88f);
+        if (trail_strength > 0.05f) {
+            draw_mesh(mesh_wing_trail_, model.m, 1.0f, 1.0f, 1.0f, trail_strength, 1.0f);
+        }
+        glDepthMask(GL_TRUE);
     }
 
-    // 5. Render 3D Checkpoint Rings
-    for (u32 i = 0; i < snap.ring_count; ++i) {
-        const RenderRing& ring = snap.rings[i];
-        f32 rgx, rgy, rgz;
-        sim_to_gl(ring.x, ring.y, ring.z, rgx, rgy, rgz);
-
-        f32 tangent_yaw = std::atan2(ring.y, ring.x) + PI_F * 0.5f;
-        Mat4 model = Mat4::mul(
-            Mat4::translate(rgx, rgy, rgz),
-            Mat4::mul(Mat4::rotate_y(tangent_yaw),
-                      Mat4::scale(ring.radius, ring.radius, ring.radius)));
-
-        if (ring.is_next)      draw_mesh(mesh_ring_, model.m, 1.0f, 0.85f, 0.15f, 0.95f, 0.0f);
-        else if (ring.passed)  draw_mesh(mesh_ring_, model.m, 0.25f, 0.92f, 0.45f, 0.75f, 0.0f);
-        else                   draw_mesh(mesh_ring_, model.m, 0.28f, 0.78f, 1.0f, 0.75f, 0.0f);
-    }
-
-    // 6. Render Volumetric 3D Clouds
+    // 5. Volumetric 3D Clouds
     for (u32 i = 0; i < snap.cloud_count; ++i) {
         const RenderCloud& cl = snap.clouds[i];
         f32 csx = lerpf(cl.prev_x, cl.x, alpha);
@@ -877,62 +1442,144 @@ void GL33Backend::render(const SimSnapshot& snap,
 
         f32 sc = cl.scale * 0.085f;
         Mat4 model = Mat4::mul(Mat4::translate(cgx, cgy, cgz), Mat4::scale(sc, sc, sc));
-        draw_mesh(mesh_cloud_, model.m, 1.0f, 1.0f, 1.0f, 0.86f, 0.0f);
+        draw_mesh(mesh_cloud_, model.m, 1.0f, 1.0f, 1.0f, 0.90f, 0.0f);
     }
 
-    // 7. Crisp Vector Glass-Cockpit HUD
+    // 6. Aerobatic Airshow 2D HUD
     glDisable(GL_DEPTH_TEST);
 
     f32 hcx = width_ * 0.5f;
     f32 hcy = height_ * 0.5f;
+
+    // Center Flight Path Reticle
     hud_line(hcx - 26.0f, hcy, hcx - 9.0f, hcy, 2.0f, 0.35f, 0.98f, 0.65f, 0.85f);
     hud_line(hcx + 9.0f, hcy, hcx + 26.0f, hcy, 2.0f, 0.35f, 0.98f, 0.65f, 0.85f);
     hud_line(hcx, hcy - 14.0f, hcx, hcy - 5.0f, 2.0f, 0.35f, 0.98f, 0.65f, 0.85f);
 
-    hud_rect(12.0f, 12.0f, 430.0f, 124.0f, 0.04f, 0.07f, 0.12f, 0.76f);
-    hud_rect_outline(12.0f, 12.0f, 430.0f, 124.0f, 0.25f, 0.58f, 0.88f, 0.90f);
+    // Bold Centered Stunt Trick Callout Banner
+    if (snap.stunt_callout_timer > 0.0f && snap.stunt_callout[0] != '\0') {
+        f32 text_len = static_cast<f32>(std::strlen(snap.stunt_callout)) * 6.0f * 2.4f;
+        f32 bx0 = hcx - text_len * 0.5f - 18.0f;
+        f32 bx1 = hcx + text_len * 0.5f + 18.0f;
+        hud_rect(bx0, 102.0f, bx1, 134.0f, 0.04f, 0.09f, 0.16f, 0.84f);
+        hud_rect_outline(bx0, 102.0f, bx1, 134.0f, 1.0f, 0.85f, 0.20f, 0.95f);
+        hud_text(hcx - text_len * 0.5f, 110.0f, snap.stunt_callout, 1.0f, 0.90f, 0.22f, 2.4f);
+    }
+
+    // Top-Left Aerobatic Flight Telemetry Card (with Fuel Gauge & Mode Indicator)
+    hud_rect(12.0f, 12.0f, 456.0f, 162.0f, 0.04f, 0.07f, 0.12f, 0.80f);
+    hud_rect_outline(12.0f, 12.0f, 456.0f, 162.0f, 0.25f, 0.58f, 0.88f, 0.90f);
 
     if (snap.plane_count > 0) {
         const RenderPlane& pl = snap.planes[0];
-        i32 hdg = static_cast<i32>((pl.yaw * 180.0f / PI_F) + 360.0f) % 360;
-        char l1[64], l2[64], l3[64];
-        std::snprintf(l1, sizeof(l1), "SPD:%3.0f KT  ALT:%4.0f M  HDG:%03d", pl.airspeed * 1.94f, pl.z, hdg);
-        std::snprintf(l2, sizeof(l2), "THR:%3.0f%%   FLP:%s   SCORE:%u", throttle * 100.0f, pl.flaps > 0.5f ? "15" : "00", snap.score);
-        std::snprintf(l3, sizeof(l3), "%s", pl.stalled ? "!! STALL WARNING - LOWER NOSE !!" : snap.status_msg);
+        i32 hdg = static_cast<i32>((yaw * 180.0f / PI_F) + 360.0f) % 360;
+        f32 fuel = clampf(pl.fuel, 0.0f, 1.0f);
+        i32 fuel_pct = static_cast<i32>(fuel * 100.0f + 0.5f);
+        bool low_fuel = (fuel <= 0.22f);
+        bool crit_fuel = (fuel <= 0.12f);
+
+        char l1[64], l2[64], l3[64], l4[64], fuel_lbl[48];
+        std::snprintf(l1, sizeof(l1), "SPD:%3.0f KT  ALT:%4.0f M  HDG:%03d", pl.airspeed * 1.94f, sz, hdg);
+        std::snprintf(l2, sizeof(l2), "THR:%3.0f%%   FLP:%s   TRICKS:%u  SCORE:%u",
+                      throttle * 100.0f, pl.flaps > 0.5f ? "15" : "00",
+                      snap.gates_cleared, snap.score);
+        std::snprintf(l3, sizeof(l3), "%s", pl.stalled ? "!! LOW AIRSPEED - LOWER NOSE !!" : snap.status_msg);
+
+        bool alert = pl.stalled || crit_fuel ||
+                     (std::strncmp(snap.status_msg, "!!", 2) == 0) ||
+                     (std::strstr(snap.status_msg, "NO FUEL") != nullptr) ||
+                     (std::strstr(snap.status_msg, "ENGINE OUT") != nullptr) ||
+                     (std::strstr(snap.status_msg, "OUT OF FUEL") != nullptr) ||
+                     (std::strstr(snap.status_msg, "COLLISION") != nullptr) ||
+                     (std::strstr(snap.status_msg, "IMPACT") != nullptr) ||
+                     (std::strstr(snap.status_msg, "SPLASHDOWN") != nullptr);
 
         hud_text(22.0f, 22.0f, l1, 0.45f, 0.96f, 0.70f, 1.6f);
         hud_text(22.0f, 42.0f, l2, 0.88f, 0.93f, 0.99f, 1.6f);
-        hud_text(22.0f, 64.0f, l3, pl.stalled ? 1.0f : 1.0f, pl.stalled ? 0.32f : 0.85f, pl.stalled ? 0.32f : 0.35f, 1.5f);
-        hud_text(22.0f, 86.0f, "[W/S] THR  [ARROWS] PITCH/ROLL  [F] FLAPS", 0.60f, 0.72f, 0.85f, 1.4f);
-        hud_text(22.0f, 104.0f, "[R] RESET  [F2] WIREFRAME  [ESC] EXIT", 0.60f, 0.72f, 0.85f, 1.4f);
+
+        // Cockpit Fuel Gauge Bar + Percentage + Active Flight Mode
+        f32 pulse = 0.65f + 0.35f * std::sin(time_sec * 10.0f);
+        f32 fr = crit_fuel ? 1.0f : (low_fuel ? 1.0f : 0.22f);
+        f32 fg = crit_fuel ? (0.22f * pulse) : (low_fuel ? 0.78f : 0.92f);
+        f32 fb = crit_fuel ? (0.22f * pulse) : (low_fuel ? 0.18f : 0.56f);
+
+        hud_text(22.0f, 64.0f, "FUEL:", 0.85f, 0.92f, 0.98f, 1.6f);
+        const f32 gx0 = 74.0f, gy0 = 63.0f, gx1 = 218.0f, gy1 = 76.0f;
+        hud_rect(gx0, gy0, gx1, gy1, 0.08f, 0.12f, 0.18f, 0.92f);
+        if (fuel > 0.001f) {
+            f32 fill_x1 = gx0 + 2.0f + fuel * (gx1 - gx0 - 4.0f);
+            hud_rect(gx0 + 2.0f, gy0 + 2.0f, fill_x1, gy1 - 2.0f, fr, fg, fb, 0.95f);
+        }
+        // 25%, 50%, 75% gauge graduation ticks
+        for (i32 q = 1; q <= 3; ++q) {
+            f32 tx = gx0 + (gx1 - gx0) * (0.25f * static_cast<f32>(q));
+            hud_line(tx, gy0 + 1.0f, tx, gy1 - 1.0f, 1.0f, 0.04f, 0.07f, 0.12f, 0.85f);
+        }
+        hud_rect_outline(gx0, gy0, gx1, gy1,
+                         crit_fuel ? 1.0f : 0.35f,
+                         crit_fuel ? 0.32f : 0.68f,
+                         crit_fuel ? 0.32f : 0.92f, 0.95f);
+
+        const char* mode_tag = (fuel <= 0.001f) ? "ENGINE OUT"
+                             : (pl.gear > 0.5f) ? "LAND MODE "
+                                                : "STUNT MODE";
+        std::snprintf(fuel_lbl, sizeof(fuel_lbl), "%3d%% [%s]", fuel_pct, mode_tag);
+        hud_text(226.0f, 64.0f, fuel_lbl, fr, fg, fb, 1.55f);
+
+        hud_text(22.0f, 84.0f, l3, 1.0f, alert ? 0.30f : 0.85f, alert ? 0.30f : 0.35f, 1.5f);
+
+        std::snprintf(l4, sizeof(l4), "COMBO: x%u", snap.combo_multiplier);
+        hud_text(22.0f, 104.0f, l4, 1.0f, 0.85f, 0.20f, 1.5f);
+        if (snap.combo_timer > 0.0f) {
+            hud_rect(125.0f, 107.0f, 225.0f, 115.0f, 0.15f, 0.18f, 0.22f, 0.85f);
+            f32 fill_w = clampf(snap.combo_timer / 6.5f, 0.0f, 1.0f) * 100.0f;
+            hud_rect(125.0f, 107.0f, 125.0f + fill_w, 115.0f, 1.0f, 0.85f, 0.18f, 0.95f);
+        }
+
+        hud_text(22.0f, 124.0f, "STUNTS: ROLLS, LOOPS, INVERTED, KNIFE-EDGE, STALL TURN", 0.55f, 0.82f, 0.96f, 1.2f);
+        hud_text(22.0f, 144.0f, "[W/S] THR [ARROWS] STICK [G] GEAR/MODE [F] FLAPS [R] RST", 0.60f, 0.72f, 0.85f, 1.25f);
     }
 
+    // Top-Right Performance Telemetry Card
     f32 rx0 = static_cast<f32>(width_) - 340.0f;
-    if (rx0 > 445.0f) {
+    if (rx0 > 470.0f) {
         hud_rect(rx0, 12.0f, static_cast<f32>(width_) - 12.0f, 82.0f, 0.04f, 0.07f, 0.12f, 0.76f);
         hud_rect_outline(rx0, 12.0f, static_cast<f32>(width_) - 12.0f, 82.0f, 0.25f, 0.58f, 0.88f, 0.90f);
         char p1[64], p2[64], p3[64];
         std::snprintf(p1, sizeof(p1), "OPENGL 3.3 GPU | FPS:%5.1f", telemetry.avg_fps());
         std::snprintf(p2, sizeof(p2), "SIM:60HZ (%.2fMS)  GPU:%.2fMS", telemetry.last_sim_ms, telemetry.last_render_ms);
-        std::snprintf(p3, sizeof(p3), "RES:%DX%D  SMOOTH SHADING", width_, height_);
+        std::snprintf(p3, sizeof(p3), "RES:%dx%d  %s", width_, height_,
+                      shadows_enabled_ ? "4X MSAA + PCF SHADOWS" : "4X MSAA");
         hud_text(rx0 + 10.0f, 22.0f, p1, 0.42f, 0.90f, 1.0f, 1.5f);
         hud_text(rx0 + 10.0f, 42.0f, p2, 1.0f, 0.78f, 0.38f, 1.5f);
         hud_text(rx0 + 10.0f, 62.0f, p3, 0.72f, 0.82f, 0.92f, 1.5f);
     }
 
+    // Bottom-Right Island Airspace Radar (with Refueling Ramp Pad Indicator)
     f32 rad_r = 58.0f;
     f32 rcx = static_cast<f32>(width_) - rad_r - 18.0f;
     f32 rcy = static_cast<f32>(height_) - rad_r - 18.0f;
     if (rcx > 140.0f && rcy > 160.0f) {
         hud_circle(rcx, rcy, rad_r, 0.04f, 0.08f, 0.13f, 0.78f);
-        f32 rscale = rad_r / 850.0f;
-        hud_line(rcx - 230.0f * rscale, rcy, rcx + 230.0f * rscale, rcy, 2.0f, 0.65f, 0.70f, 0.76f, 0.9f);
+        f32 rscale = rad_r / 2100.0f;
+        hud_line(rcx - 240.0f * rscale, rcy, rcx + 240.0f * rscale, rcy, 2.0f, 0.65f, 0.70f, 0.76f, 0.9f);
 
-        for (u32 i = 0; i < snap.ring_count; ++i) {
-            f32 bx = rcx + snap.rings[i].x * rscale;
-            f32 by = rcy + snap.rings[i].y * rscale;
-            if (snap.rings[i].is_next) hud_circle(bx, by, 3.5f, 1.0f, 0.86f, 0.18f, 1.0f);
-            else hud_circle(bx, by, 2.2f, 0.28f, 0.76f, 1.0f, 0.9f);
+        // North refueling ramp pad marker (pulses amber when fuel < 25%)
+        bool need_refuel = (snap.plane_count > 0 && snap.planes[0].fuel < 0.25f);
+        f32 rp_pulse = need_refuel ? (0.6f + 0.4f * std::sin(time_sec * 8.0f)) : 1.0f;
+        hud_line(rcx - 140.0f * rscale, rcy - 56.0f * rscale,
+                 rcx + 115.0f * rscale, rcy - 56.0f * rscale,
+                 2.0f,
+                 need_refuel ? 1.0f : 0.30f,
+                 need_refuel ? (0.78f * rp_pulse) : 0.85f,
+                 need_refuel ? 0.18f : 1.0f,
+                 0.95f);
+
+        // AI airshow wingmen blips
+        for (u32 i = 1; i < snap.plane_count; ++i) {
+            f32 ax = rcx + snap.planes[i].x * rscale;
+            f32 ay = rcy + snap.planes[i].y * rscale;
+            hud_circle(ax, ay, 2.4f, 1.0f, 0.68f, 0.30f, 0.9f);
         }
 
         f32 pbx = rcx + sx * rscale;
@@ -986,14 +1633,17 @@ void GL33Backend::hud_line(f32 x0, f32 y0, f32 x1, f32 y1, f32 thickness, f32 r,
 }
 
 void GL33Backend::hud_circle(f32 cx, f32 cy, f32 rad, f32 r, f32 g, f32 b, f32 a) {
-    constexpr i32 SEGS = 28;
-    for (i32 i = 0; i < SEGS; ++i) {
-        f32 a0 = (2.0f * PI_F * i) / SEGS;
-        f32 a1 = (2.0f * PI_F * (i + 1)) / SEGS;
+    for (i32 i = 0; i < HUD_CIRCLE_SEGS; ++i) {
         hud_tris_.push_back({cx, cy, r, g, b, a});
-        hud_tris_.push_back({cx + std::cos(a0) * rad, cy + std::sin(a0) * rad, r, g, b, a});
-        hud_tris_.push_back({cx + std::cos(a1) * rad, cy + std::sin(a1) * rad, r, g, b, a});
+        hud_tris_.push_back({cx + s_circle_cos[i]     * rad, cy + s_circle_sin[i]     * rad, r, g, b, a});
+        hud_tris_.push_back({cx + s_circle_cos[i + 1] * rad, cy + s_circle_sin[i + 1] * rad, r, g, b, a});
     }
+}
+
+void GL33Backend::hud_tri(f32 x0, f32 y0, f32 x1, f32 y1, f32 x2, f32 y2, f32 r, f32 g, f32 b, f32 a) {
+    hud_tris_.push_back({x0, y0, r, g, b, a});
+    hud_tris_.push_back({x1, y1, r, g, b, a});
+    hud_tris_.push_back({x2, y2, r, g, b, a});
 }
 
 void GL33Backend::hud_text(f32 x, f32 y, const char* str, f32 r, f32 g, f32 b, f32 scale) {

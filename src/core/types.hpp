@@ -27,9 +27,19 @@ inline f32 lerpf(f32 a, f32 b, f32 t) {
 }
 
 inline f32 wrap_angle(f32 a) {
-    while (a > PI_F) a -= 2.0f * PI_F;
-    while (a < -PI_F) a += 2.0f * PI_F;
-    return a;
+    a = std::fmod(a + PI_F, 2.0f * PI_F);
+    return (a < 0.0f ? a + 2.0f * PI_F : a) - PI_F;
+}
+
+inline f32 lerp_angle(f32 a, f32 b, f32 t) {
+    return wrap_angle(a + wrap_angle(b - a) * t);
+}
+
+// Frame-rate-independent exponential smoothing (lambda = responsiveness in 1/s)
+inline f32 exp_smooth(f32 current, f32 target, f32 lambda, f32 dt) {
+    f32 clamped_dt = clampf(dt, 0.0f, 0.25f);
+    f32 k = 1.0f - std::exp(-lambda * clamped_dt);
+    return current + (target - current) * k;
 }
 
 inline u32 pack_argb(u8 a, u8 r, u8 g, u8 b) {

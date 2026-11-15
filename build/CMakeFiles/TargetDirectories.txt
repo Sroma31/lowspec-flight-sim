@@ -1,0 +1,5 @@
+C:/Users/Samu/Desktop/lowspec-flight-sim/build/CMakeFiles/sim_core.dir
+C:/Users/Samu/Desktop/lowspec-flight-sim/build/CMakeFiles/render_sw.dir
+C:/Users/Samu/Desktop/lowspec-flight-sim/build/CMakeFiles/lowspec_sim.dir
+C:/Users/Samu/Desktop/lowspec-flight-sim/build/CMakeFiles/ALL_BUILD.dir
+C:/Users/Samu/Desktop/lowspec-flight-sim/build/CMakeFiles/ZERO_CHECK.dir

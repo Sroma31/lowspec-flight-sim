@@ -24,11 +24,13 @@ public:
         using clock = std::chrono::steady_clock;
 
         auto t0 = clock::now();
+        world_.set_frame_dt(static_cast<f32>(frame_dt_sec));
         world_.set_inputs(pending_inputs_);
         sim_clock_.feed(frame_dt_sec);
         while (sim_clock_.step_ready()) {
             world_.step(sim_clock_.fixed_dt_f32());
         }
+        world_.sim_buffer.back_buffer().last_frame_dt = static_cast<f32>(frame_dt_sec);
         auto t1 = clock::now();
 
         if (backend_) {

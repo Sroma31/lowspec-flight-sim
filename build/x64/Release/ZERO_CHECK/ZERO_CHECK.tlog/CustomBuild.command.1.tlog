@@ -1,0 +1,10 @@
+^C:\USERS\SAMU\DESKTOP\LOWSPEC-FLIGHT-SIM\BUILD\CMAKEFILES\372BE9925B92EBDD3652A19E479765EC\GENERATE.STAMP.RULE
+setlocal
+C:\Users\Samu\AppData\Local\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\mingw64\bin\cmake.exe -SC:/Users/Samu/Desktop/lowspec-flight-sim -BC:/Users/Samu/Desktop/lowspec-flight-sim/build --check-stamp-list CMakeFiles/generate.stamp.list --vs-solution-file C:/Users/Samu/Desktop/lowspec-flight-sim/build/lowspec_flight_sim.sln
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd
