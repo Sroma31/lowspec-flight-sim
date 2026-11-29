@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 namespace {
 
@@ -413,8 +414,9 @@ void main() {
 }
 )";
 
-const char* FS_3D_SRC = R"(
-#version 330 core
+// Fragment shader body; compiled twice with a header that defines DETAIL 1 (High) or
+// DETAIL 0 (Low/Medium: no procedural noise, cheaper shadow filtering).
+const char* FS_3D_BODY = R"(
 in vec3 vWorldPos;
 in vec3 vNormal;
 in vec4 vColor;
@@ -462,6 +464,7 @@ float calcShadow(vec4 lightSpacePos, vec3 N, vec3 L) {
     float bias = max(0.0016 * (1.0 - dot(N, L)), 0.0004);
     vec2 texelSize = 1.0 / vec2(textureSize(uShadowMap, 0));
     float shadow = 0.0;
+#if DETAIL
     for (int x = -1; x <= 1; ++x) {
         for (int y = -1; y <= 1; ++y) {
             float pcfDepth = texture(uShadowMap, proj.xy + vec2(x, y) * texelSize).r;
@@ -469,6 +472,15 @@ float calcShadow(vec4 lightSpacePos, vec3 N, vec3 L) {
         }
     }
     return (shadow / 9.0) * borderFade;
+#else
+    // 4-tap PCF: about half the texture fetches of the 3x3 kernel
+    for (int i = 0; i < 4; ++i) {
+        vec2 o = vec2((i & 1) == 0 ? -0.5 : 0.5, (i & 2) == 0 ? -0.5 : 0.5);
+        float pcfDepth = texture(uShadowMap, proj.xy + o * texelSize).r;
+        shadow += (proj.z - bias > pcfDepth) ? 1.0 : 0.0;
+    }
+    return (shadow * 0.25) * borderFade;
+#endif
 }
 
 vec3 acesToneMap(vec3 x) {
@@ -510,7 +522,11 @@ void main() {
     if (isOcean) {
         float w1 = sin(vWorldPos.x * 0.048 + uTime * 2.1) * cos(vWorldPos.z * 0.045 - uTime * 1.6);
         float w2 = cos((vWorldPos.x + vWorldPos.z) * 0.11 - uTime * 2.8);
+#if DETAIL
         float w3 = (valueNoise(vWorldPos.xz * 0.18 + vec2(uTime * 0.6, -uTime * 0.4)) - 0.5) * 0.5;
+#else
+        float w3 = sin(vWorldPos.x * 0.21 - vWorldPos.z * 0.17 + uTime * 1.3) * 0.2;
+#endif
         vec3 waveN = normalize(vec3((w1 + w3) * 0.18, 1.0, (w2 - w3) * 0.18));
 
         vec3 H = normalize(L + V);
@@ -520,6 +536,7 @@ void main() {
         vec3 skyRefl   = vec3(0.18, 0.42, 0.78);
         baseCol = mix(deepWater, skyRefl, fresnel * 0.48);
     } else {
+#if DETAIL
         if (detailFade > 0.01) {
             float nCoarse = valueNoise(vWorldPos.xz * 0.055);
             float nFine   = valueNoise(vWorldPos.xz * 0.45);
@@ -537,6 +554,7 @@ void main() {
                 baseCol = mix(baseCol, vec3(0.76, 0.86, 0.96), foamMask * 0.65 * detailFade);
             }
         }
+#endif
 
         vec3 H = normalize(L + V);
         spec = pow(max(dot(N, H), 0.0), 40.0) * 0.24;
@@ -629,6 +647,11 @@ GLuint compile_program(const GL33Procs& gl, const char* vs_src, const char* fs_s
 
 GL33Backend::~GL33Backend() {
     if (!initialized_) return;
+    destroy_scene_targets();
+    destroy_shadow_map();
+    if (timers_supported_) {
+        for (i32 f = 0; f < QUERY_FRAMES; ++f) gl_.DeleteQueries(PASS_COUNT, gpu_queries_[f]);
+    }
     destroy_mesh(mesh_sky_);
     destroy_mesh(mesh_world_);
     destroy_mesh(mesh_aircraft_);
@@ -636,12 +659,11 @@ GL33Backend::~GL33Backend() {
     destroy_mesh(mesh_wing_trail_);
     destroy_mesh(mesh_shadow_);
     destroy_mesh(mesh_cloud_);
-    if (shadow_tex_) glDeleteTextures(1, &shadow_tex_);
-    if (shadow_fbo_ && gl_.DeleteFramebuffers) gl_.DeleteFramebuffers(1, &shadow_fbo_);
     if (prog_shadow_) gl_.DeleteProgram(prog_shadow_);
     if (hud_vbo_) gl_.DeleteBuffers(1, &hud_vbo_);
     if (hud_vao_) gl_.DeleteVertexArrays(1, &hud_vao_);
-    if (prog_3d_) gl_.DeleteProgram(prog_3d_);
+    if (prog_3d_hi_) gl_.DeleteProgram(prog_3d_hi_);
+    if (prog_3d_lo_) gl_.DeleteProgram(prog_3d_lo_);
     if (prog_2d_) gl_.DeleteProgram(prog_2d_);
 }
 
@@ -671,20 +693,31 @@ void GL33Backend::destroy_mesh(MeshGL& m) {
     m = {};
 }
 
-bool GL33Backend::init_shadow_map() {
+void GL33Backend::destroy_shadow_map() {
+    if (shadow_tex_) glDeleteTextures(1, &shadow_tex_);
+    if (shadow_fbo_ && gl_.DeleteFramebuffers) gl_.DeleteFramebuffers(1, &shadow_fbo_);
+    shadow_tex_ = 0;
+    shadow_fbo_ = 0;
+    shadow_res_ = 0;
+    shadows_enabled_ = false;
+}
+
+bool GL33Backend::init_shadow_map(i32 res) {
     if (!gl_.GenFramebuffers || !gl_.BindFramebuffer || !gl_.FramebufferTexture2D ||
         !gl_.CheckFramebufferStatus || !gl_.ActiveTexture || !gl_.Uniform1i) {
         return false;
     }
 
-    prog_shadow_ = compile_program(gl_, VS_SHADOW_SRC, FS_SHADOW_SRC);
-    if (!prog_shadow_) return false;
-    loc_shadow_light_vp_ = gl_.GetUniformLocation(prog_shadow_, "uLightVP");
-    loc_shadow_model_    = gl_.GetUniformLocation(prog_shadow_, "uModel");
+    if (!prog_shadow_) {
+        prog_shadow_ = compile_program(gl_, VS_SHADOW_SRC, FS_SHADOW_SRC);
+        if (!prog_shadow_) return false;
+        loc_shadow_light_vp_ = gl_.GetUniformLocation(prog_shadow_, "uLightVP");
+        loc_shadow_model_    = gl_.GetUniformLocation(prog_shadow_, "uModel");
+    }
 
     glGenTextures(1, &shadow_tex_);
     glBindTexture(GL_TEXTURE_2D, shadow_tex_);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, SHADOW_RES, SHADOW_RES, 0,
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, res, res, 0,
                  GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -703,22 +736,16 @@ bool GL33Backend::init_shadow_map() {
     gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
     glBindTexture(GL_TEXTURE_2D, 0);
 
-    return status == GL_FRAMEBUFFER_COMPLETE;
-}
-
-bool GL33Backend::init(i32 width, i32 height) {
-    if (!load_gl33_procs(gl_)) {
-        std::fprintf(stderr, "Failed to load OpenGL 3.3 procedures.\n");
+    if (status != GL_FRAMEBUFFER_COMPLETE) {
+        destroy_shadow_map();
         return false;
     }
+    shadow_res_ = res;
+    return true;
+}
 
-    init_glyph_table();
-    init_circle_table();
-
-    prog_3d_ = compile_program(gl_, VS_3D_SRC, FS_3D_SRC);
-    prog_2d_ = compile_program(gl_, VS_2D_SRC, FS_2D_SRC);
-    if (!prog_3d_ || !prog_2d_) return false;
-
+void GL33Backend::bind_program_3d(bool detail) {
+    prog_3d_ = detail ? prog_3d_hi_ : prog_3d_lo_;
     loc_vp_         = gl_.GetUniformLocation(prog_3d_, "uVP");
     loc_light_vp_   = gl_.GetUniformLocation(prog_3d_, "uLightVP");
     loc_model_      = gl_.GetUniformLocation(prog_3d_, "uModel");
@@ -730,6 +757,192 @@ bool GL33Backend::init(i32 width, i32 height) {
     loc_unlit_      = gl_.GetUniformLocation(prog_3d_, "uUnlit");
     loc_shadow_map_ = gl_.GetUniformLocation(prog_3d_, "uShadowMap");
     loc_shadows_on_ = gl_.GetUniformLocation(prog_3d_, "uShadowsOn");
+}
+
+void GL33Backend::destroy_scene_targets() {
+    if (scene_fbo_) gl_.DeleteFramebuffers(1, &scene_fbo_);
+    if (resolve_fbo_) gl_.DeleteFramebuffers(1, &resolve_fbo_);
+    GLuint rbs[3] = {scene_color_rb_, scene_depth_rb_, resolve_color_rb_};
+    for (GLuint rb : rbs) {
+        if (rb) gl_.DeleteRenderbuffers(1, &rb);
+    }
+    scene_fbo_ = resolve_fbo_ = 0;
+    scene_color_rb_ = scene_depth_rb_ = resolve_color_rb_ = 0;
+    use_scene_target_ = false;
+}
+
+bool GL33Backend::create_scene_targets() {
+    destroy_scene_targets();
+    scene_w_ = std::max(1, static_cast<i32>(static_cast<f32>(width_) * settings_.render_scale + 0.5f));
+    scene_h_ = std::max(1, static_cast<i32>(static_cast<f32>(height_) * settings_.render_scale + 0.5f));
+
+    const bool wants_target = (settings_.render_scale < 0.999f) || (settings_.msaa_samples > 0);
+    const bool have_procs = gl_.GenRenderbuffers && gl_.BindRenderbuffer && gl_.RenderbufferStorage &&
+                            gl_.RenderbufferStorageMultisample && gl_.FramebufferRenderbuffer &&
+                            gl_.BlitFramebuffer && gl_.GenFramebuffers && gl_.DeleteRenderbuffers;
+    if (!wants_target || !have_procs) {
+        scene_w_ = width_;
+        scene_h_ = height_;
+        return !wants_target;
+    }
+
+    const i32 samples = settings_.msaa_samples;
+    auto make_rb = [&](GLenum fmt, i32 ms) {
+        GLuint rb = 0;
+        gl_.GenRenderbuffers(1, &rb);
+        gl_.BindRenderbuffer(GL_RENDERBUFFER, rb);
+        if (ms > 0) gl_.RenderbufferStorageMultisample(GL_RENDERBUFFER, ms, fmt, scene_w_, scene_h_);
+        else        gl_.RenderbufferStorage(GL_RENDERBUFFER, fmt, scene_w_, scene_h_);
+        return rb;
+    };
+
+    gl_.GenFramebuffers(1, &scene_fbo_);
+    gl_.BindFramebuffer(GL_FRAMEBUFFER, scene_fbo_);
+    scene_color_rb_ = make_rb(GL_RGBA8, samples);
+    scene_depth_rb_ = make_rb(GL_DEPTH_COMPONENT24, samples);
+    gl_.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, scene_color_rb_);
+    gl_.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, scene_depth_rb_);
+    bool ok = (gl_.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+
+    if (ok && samples > 0) {
+        // Multisampled buffers can't be scaled by a blit: resolve to a 1x buffer first
+        gl_.GenFramebuffers(1, &resolve_fbo_);
+        gl_.BindFramebuffer(GL_FRAMEBUFFER, resolve_fbo_);
+        resolve_color_rb_ = make_rb(GL_RGBA8, 0);
+        gl_.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, resolve_color_rb_);
+        ok = (gl_.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    }
+
+    gl_.BindRenderbuffer(GL_RENDERBUFFER, 0);
+    gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
+
+    if (!ok) {
+        std::fprintf(stderr, "Offscreen scene target unavailable (%dx%d, %dx MSAA); rendering at native resolution.\n",
+                     scene_w_, scene_h_, samples);
+        destroy_scene_targets();
+        settings_.render_scale = 1.0f;
+        settings_.msaa_samples = 0;
+        scene_w_ = width_;
+        scene_h_ = height_;
+        return false;
+    }
+    use_scene_target_ = true;
+    return true;
+}
+
+void GL33Backend::apply_settings(const GraphicsSettings& requested) {
+    settings_ = requested;
+
+    GLint max_samples = 0;
+    glGetIntegerv(GL_MAX_SAMPLES, &max_samples);
+    if (settings_.msaa_samples > max_samples) settings_.msaa_samples = (max_samples >= 2) ? max_samples : 0;
+
+    if (settings_.shadow_res != shadow_res_) {
+        destroy_shadow_map();
+        if (settings_.shadow_res > 0) {
+            shadows_enabled_ = init_shadow_map(settings_.shadow_res);
+            if (!shadows_enabled_) settings_.shadow_res = 0;
+        }
+    }
+
+    bind_program_3d(settings_.detail_shading);
+    create_scene_targets();
+    governor_.reset();
+}
+
+void GL33Backend::set_quality(QualityPreset preset) {
+    requested_quality_ = preset;
+    if (!initialized_) return;
+    QualityPreset p = (preset == QualityPreset::Auto) ? preset_from_gpu_name(vendor_name_, device_name_) : preset;
+    apply_settings(settings_for_preset(p));
+}
+
+void GL33Backend::cycle_quality() {
+    // AUTO -> LOW -> MEDIUM -> HIGH -> AUTO
+    QualityPreset next = QualityPreset::Auto;
+    switch (requested_quality_) {
+        case QualityPreset::Auto:   next = QualityPreset::Low; break;
+        case QualityPreset::Low:    next = QualityPreset::Medium; break;
+        case QualityPreset::Medium: next = QualityPreset::High; break;
+        case QualityPreset::High:   next = QualityPreset::Auto; break;
+    }
+    set_quality(next);
+}
+
+void GL33Backend::begin_gpu_pass(GpuPass pass) {
+    if (!timers_supported_ || query_active_) return;
+    gl_.BeginQuery(GL_TIME_ELAPSED, gpu_queries_[query_frame_][pass]);
+    gpu_query_issued_[query_frame_][pass] = true;
+    query_active_ = true;
+}
+
+void GL33Backend::end_gpu_pass() {
+    if (!timers_supported_ || !query_active_) return;
+    gl_.EndQuery(GL_TIME_ELAPSED);
+    query_active_ = false;
+}
+
+void GL33Backend::collect_gpu_timings(FrameTelemetry& telemetry) {
+    if (!timers_supported_) return;
+    // Advance the ring; the slot we are about to reuse holds results from
+    // QUERY_FRAMES-1 frames ago, which are normally ready (no pipeline stall).
+    query_frame_ = (query_frame_ + 1) % QUERY_FRAMES;
+    bool any = false;
+    for (i32 pass = 0; pass < PASS_COUNT; ++pass) {
+        if (!gpu_query_issued_[query_frame_][pass]) {
+            gpu_pass_ms_[pass] = 0.0; // pass skipped that frame (e.g. shadows off)
+            continue;
+        }
+        GLint available = 0;
+        gl_.GetQueryObjectiv(gpu_queries_[query_frame_][pass], GL_QUERY_RESULT_AVAILABLE, &available);
+        if (available) {
+            GLuint64_t ns = 0;
+            gl_.GetQueryObjectui64v(gpu_queries_[query_frame_][pass], GL_QUERY_RESULT, &ns);
+            gpu_pass_ms_[pass] = static_cast<f64>(ns) * 1e-6;
+            any = true;
+        }
+        gpu_query_issued_[query_frame_][pass] = false;
+    }
+    if (!any) return;
+    telemetry.gpu_shadow_ms = gpu_pass_ms_[PASS_SHADOW];
+    telemetry.gpu_scene_ms  = gpu_pass_ms_[PASS_SCENE];
+    telemetry.gpu_post_ms   = gpu_pass_ms_[PASS_POST];
+    telemetry.gpu_hud_ms    = gpu_pass_ms_[PASS_HUD];
+    telemetry.gpu_total_ms  = gpu_pass_ms_[PASS_SHADOW] + gpu_pass_ms_[PASS_SCENE] +
+                              gpu_pass_ms_[PASS_POST] + gpu_pass_ms_[PASS_HUD];
+}
+
+bool GL33Backend::init(i32 width, i32 height) {
+    if (initialized_) { // idempotent: never rebuild GPU resources twice
+        resize(width, height);
+        return true;
+    }
+    if (!load_gl33_procs(gl_)) {
+        std::fprintf(stderr, "Failed to load OpenGL 3.3 procedures.\n");
+        return false;
+    }
+
+    init_glyph_table();
+    init_circle_table();
+
+    const std::string fs_hi = std::string("#version 330 core\n#define DETAIL 1\n") + FS_3D_BODY;
+    const std::string fs_lo = std::string("#version 330 core\n#define DETAIL 0\n") + FS_3D_BODY;
+    prog_3d_hi_ = compile_program(gl_, VS_3D_SRC, fs_hi.c_str());
+    prog_3d_lo_ = compile_program(gl_, VS_3D_SRC, fs_lo.c_str());
+    prog_2d_ = compile_program(gl_, VS_2D_SRC, FS_2D_SRC);
+    if (!prog_3d_hi_ || !prog_3d_lo_ || !prog_2d_) return false;
+    bind_program_3d(true);
+
+    const char* gl_vendor   = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
+    const char* gl_renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+    std::snprintf(vendor_name_, sizeof(vendor_name_), "%s", gl_vendor ? gl_vendor : "unknown");
+    std::snprintf(device_name_, sizeof(device_name_), "%s", gl_renderer ? gl_renderer : "OpenGL");
+
+    timers_supported_ = gl_.GenQueries && gl_.DeleteQueries && gl_.BeginQuery && gl_.EndQuery &&
+                        gl_.GetQueryObjectiv && gl_.GetQueryObjectui64v;
+    if (timers_supported_) {
+        for (i32 f = 0; f < QUERY_FRAMES; ++f) gl_.GenQueries(PASS_COUNT, gpu_queries_[f]);
+    }
 
     loc_2d_screen_ = gl_.GetUniformLocation(prog_2d_, "uScreen");
 
@@ -742,8 +955,6 @@ bool GL33Backend::init(i32 width, i32 height) {
     gl_.EnableVertexAttribArray(1);
     gl_.VertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex2D), reinterpret_cast<void*>(offsetof(Vertex2D, r)));
     gl_.BindVertexArray(0);
-
-    shadows_enabled_ = init_shadow_map();
 
     build_sky_dome();
     build_world_mesh();
@@ -759,14 +970,21 @@ bool GL33Backend::init(i32 width, i32 height) {
     glEnable(GL_MULTISAMPLE);
 
     initialized_ = true;
-    resize(width, height);
+    width_ = (width > 0) ? width : 960;
+    height_ = (height > 0) ? height : 540;
+    glViewport(0, 0, width_, height_);
+    set_quality(requested_quality_); // resolves Auto from the GPU name, builds targets
     return true;
 }
 
 void GL33Backend::resize(i32 width, i32 height) {
-    width_ = (width > 0) ? width : 960;
-    height_ = (height > 0) ? height : 540;
+    width = (width > 0) ? width : 960;
+    height = (height > 0) ? height : 540;
+    if (width == width_ && height == height_ && initialized_) return;
+    width_ = width;
+    height_ = height;
     glViewport(0, 0, width_, height_);
+    if (initialized_) create_scene_targets();
 }
 
 void GL33Backend::build_sky_dome() {
@@ -1182,6 +1400,8 @@ void GL33Backend::render(const SimSnapshot& snap,
                          FrameTelemetry& telemetry) {
     if (!initialized_ || width_ <= 0 || height_ <= 0) return;
 
+    collect_gpu_timings(telemetry);
+
     hud_tris_.clear();
     hud_lines_.clear();
     hud_tris_.reserve(4096);
@@ -1225,8 +1445,9 @@ void GL33Backend::render(const SimSnapshot& snap,
         light_vp = Mat4::mul(light_proj, light_view);
 
         // --- PASS 1: Directional Shadow Map ---
+        begin_gpu_pass(PASS_SHADOW);
         gl_.BindFramebuffer(GL_FRAMEBUFFER, shadow_fbo_);
-        glViewport(0, 0, SHADOW_RES, SHADOW_RES);
+        glViewport(0, 0, shadow_res_, shadow_res_);
         glClear(GL_DEPTH_BUFFER_BIT);
         glEnable(GL_POLYGON_OFFSET_FILL);
         glPolygonOffset(2.5f, 4.0f);
@@ -1254,7 +1475,7 @@ void GL33Backend::render(const SimSnapshot& snap,
 
         glDisable(GL_POLYGON_OFFSET_FILL);
         gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
-        glViewport(0, 0, width_, height_);
+        end_gpu_pass();
     }
 
     // --- PASS 2: Main 3D Scene ---
@@ -1319,6 +1540,15 @@ void GL33Backend::render(const SimSnapshot& snap,
     Mat4 view = Mat4::look_at(smooth_cam_x_ + shake_x, smooth_cam_y_ + shake_y, smooth_cam_z_,
                               target_x, target_y, target_z, up_x, up_y, up_z);
     Mat4 vp = Mat4::mul(proj, view);
+
+    // 3D scene goes to the (scaled / multisampled) offscreen target when enabled
+    begin_gpu_pass(PASS_SCENE);
+    if (use_scene_target_) {
+        gl_.BindFramebuffer(GL_FRAMEBUFFER, scene_fbo_);
+        glViewport(0, 0, scene_w_, scene_h_);
+    } else {
+        glViewport(0, 0, width_, height_);
+    }
 
     glClearColor(0.54f, 0.75f, 0.95f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -1417,7 +1647,30 @@ void GL33Backend::render(const SimSnapshot& snap,
         draw_mesh(mesh_cloud_, model.m, 1.0f, 1.0f, 1.0f, 0.90f, 0.0f);
     }
 
-    // 6. Aerobatic Airshow 2D HUD
+    end_gpu_pass();
+
+    // Resolve MSAA and upscale the 3D scene to the window
+    begin_gpu_pass(PASS_POST);
+    if (use_scene_target_) {
+        GLuint src_fbo = scene_fbo_;
+        if (resolve_fbo_) {
+            gl_.BindFramebuffer(GL_READ_FRAMEBUFFER, scene_fbo_);
+            gl_.BindFramebuffer(GL_DRAW_FRAMEBUFFER, resolve_fbo_);
+            gl_.BlitFramebuffer(0, 0, scene_w_, scene_h_, 0, 0, scene_w_, scene_h_,
+                                GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            src_fbo = resolve_fbo_;
+        }
+        const bool same_size = (scene_w_ == width_ && scene_h_ == height_);
+        gl_.BindFramebuffer(GL_READ_FRAMEBUFFER, src_fbo);
+        gl_.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        gl_.BlitFramebuffer(0, 0, scene_w_, scene_h_, 0, 0, width_, height_,
+                            GL_COLOR_BUFFER_BIT, same_size ? GL_NEAREST : GL_LINEAR);
+        gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+    glViewport(0, 0, width_, height_);
+    end_gpu_pass();
+
+    // 6. Aerobatic Airshow 2D HUD (always at native resolution)
     glDisable(GL_DEPTH_TEST);
 
     f32 hcx = width_ * 0.5f;
@@ -1513,15 +1766,25 @@ void GL33Backend::render(const SimSnapshot& snap,
     }
 
     // Top-Right Performance Telemetry Card
-    f32 rx0 = static_cast<f32>(width_) - 340.0f;
+    f32 rx0 = static_cast<f32>(width_) - 380.0f;
     if (rx0 > 470.0f) {
         hud_rect(rx0, 12.0f, static_cast<f32>(width_) - 12.0f, 82.0f, 0.04f, 0.07f, 0.12f, 0.76f);
         hud_rect_outline(rx0, 12.0f, static_cast<f32>(width_) - 12.0f, 82.0f, 0.25f, 0.58f, 0.88f, 0.90f);
         char p1[64], p2[64], p3[64];
-        std::snprintf(p1, sizeof(p1), "OPENGL 3.3 GPU | FPS:%5.1f", telemetry.avg_fps());
-        std::snprintf(p2, sizeof(p2), "SIM:60HZ (%.2fMS)  GPU:%.2fMS", telemetry.last_sim_ms, telemetry.last_render_ms);
-        std::snprintf(p3, sizeof(p3), "RES:%dx%d  %s", width_, height_,
-                      shadows_enabled_ ? "4X MSAA + PCF SHADOWS" : "4X MSAA");
+        std::snprintf(p1, sizeof(p1), "OPENGL %dX%d  FPS:%5.1f", width_, height_, telemetry.avg_fps());
+        if (telemetry.gpu_total_ms >= 0.0) {
+            std::snprintf(p2, sizeof(p2), "SIM %.2fMS  GPU %.2fMS", telemetry.last_sim_ms, telemetry.gpu_total_ms);
+        } else {
+            std::snprintf(p2, sizeof(p2), "SIM %.2fMS  CPU DRAW %.2fMS", telemetry.last_sim_ms, telemetry.last_render_ms);
+        }
+        char shadow_tag[16];
+        if (shadows_enabled_) std::snprintf(shadow_tag, sizeof(shadow_tag), "SHD%d", shadow_res_);
+        else                  std::snprintf(shadow_tag, sizeof(shadow_tag), "SHD OFF");
+        std::snprintf(p3, sizeof(p3), "[F4] %s%s %d%% AA%d %s",
+                      requested_quality_ == QualityPreset::Auto ? "AUTO:" : "",
+                      quality_name(settings_.preset),
+                      static_cast<i32>(settings_.render_scale * 100.0f + 0.5f),
+                      settings_.msaa_samples, shadow_tag);
         hud_text(rx0 + 10.0f, 22.0f, p1, 0.42f, 0.90f, 1.0f, 1.5f);
         hud_text(rx0 + 10.0f, 42.0f, p2, 1.0f, 0.78f, 0.38f, 1.5f);
         hud_text(rx0 + 10.0f, 62.0f, p3, 0.72f, 0.82f, 0.92f, 1.5f);
@@ -1560,6 +1823,7 @@ void GL33Backend::render(const SimSnapshot& snap,
         hud_line(pbx, pby, pbx + std::cos(yaw) * 12.0f, pby - std::sin(yaw) * 12.0f, 2.0f, 0.35f, 1.0f, 0.50f, 1.0f);
     }
 
+    begin_gpu_pass(PASS_HUD);
     gl_.UseProgram(prog_2d_);
     gl_.Uniform2f(loc_2d_screen_, static_cast<f32>(width_), static_cast<f32>(height_));
     gl_.BindVertexArray(hud_vao_);
@@ -1576,7 +1840,18 @@ void GL33Backend::render(const SimSnapshot& snap,
         glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(hud_lines_.size()));
     }
 
+    end_gpu_pass();
+
     glPolygonMode(GL_FRONT_AND_BACK, flags.show_dirty_rects ? GL_LINE : GL_FILL);
+
+    // Auto quality: step down one preset if this GPU can't hold ~60 FPS
+    if (requested_quality_ == QualityPreset::Auto && auto_adjust_ &&
+        governor_.feed(telemetry.last_frame_ms, telemetry.gpu_total_ms, settings_.preset)) {
+        QualityPreset lower = lower_preset(settings_.preset);
+        std::fprintf(stderr, "Auto quality: GPU too slow, switching %s -> %s\n",
+                     quality_name(settings_.preset), quality_name(lower));
+        apply_settings(settings_for_preset(lower));
+    }
 
     telemetry.dirty_rect_count = 1;
     telemetry.dirty_pixel_pct = 100.0f;

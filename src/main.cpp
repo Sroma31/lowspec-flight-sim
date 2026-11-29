@@ -1,23 +1,32 @@
 #include "core/types.hpp"
 #include "platform/app_host.hpp"
+#include "platform/benchmark.hpp"
 #include "render/software/sw_backend.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
-int run_native_windowed(i32 width, i32 height, bool force_sw);
+int run_native_windowed(const RunOptions& opts);
 
 namespace {
 
 void print_usage(const char* exe) {
     std::printf(
         "Usage: %s [options]\n"
-        "  --width <px>     Window width in pixels (default: 1280)\n"
-        "  --height <px>    Window height in pixels (default: 720)\n"
-        "  --backend=<gl|sw> Renderer: OpenGL 3.3 (default, auto-fallback) or CPU software\n"
-        "  --sw             Same as --backend=sw\n"
-        "  --headless [N]   Run N headless simulation/render frames (default: 300) and exit\n"
-        "  --help           Show this help message\n\n"
+        "  --width <px>        Window width in pixels (default: 1280)\n"
+        "  --height <px>       Window height in pixels (default: 720)\n"
+        "  --backend=<gl|sw>   Renderer: OpenGL 3.3 (default, auto-fallback) or CPU software\n"
+        "  --sw                Same as --backend=sw\n"
+        "  --quality=<q>       auto (default) | low | medium | high  (GPU renderer)\n"
+        "                        low:    50%% 3D resolution, no AA, blob shadow, simple shading\n"
+        "                        medium: 75%% 3D resolution, 2x MSAA, shadows, simple shading\n"
+        "                        high:   full resolution, 4x MSAA, shadows, detailed shading\n"
+        "                        auto:   pick from the GPU, step down at runtime if too slow\n"
+        "  --no-vsync          Disable vertical sync\n"
+        "  --benchmark [sec]   Fly a fixed autopilot route for <sec> of sim time (default 60),\n"
+        "                      print FPS and GPU time per pass, then exit (vsync off)\n"
+        "  --headless [N]      Run N frames without a window (CPU renderer) and exit\n"
+        "  --help              Show this help message\n\n"
         "Flight Controls:\n"
         "  W / S            Increase / Decrease throttle (wheel brakes on ground at idle)\n"
         "  Up / Down        Pitch nose down / Pitch nose up\n"
@@ -27,30 +36,22 @@ void print_usage(const char* exe) {
         "  R                Reset aircraft to Runway 09\n"
         "  F2               Toggle wireframe / dirty-rect debug view\n"
         "  F3               Toggle camera follow mode\n"
+        "  F4               Cycle graphics quality (Auto / Low / Medium / High)\n"
         "  Esc              Quit\n",
         exe);
 }
 
-int run_headless_benchmark(i32 width, i32 height, i32 frames) {
+int run_headless(i32 width, i32 height, i32 frames) {
     SwBackend sw_backend;
     sw_backend.init(width, height);
 
     AppHost host;
     host.init(&sw_backend, width, height);
 
-    // Apply full throttle and slight climb input during automated test run
-    host.mutable_inputs().throttle_delta = 1.0f;
-
+    BenchmarkPilot pilot;
     const f64 fixed_dt = 1.0 / 60.0;
-    i32 rotate_frame = -1;
     for (i32 i = 0; i < frames; ++i) {
-        // Rotate once takeoff speed is reached, hold for 1.5 s, then release
-        if (rotate_frame < 0 && host.world().planes.airspeed[0] >= 27.0f) {
-            rotate_frame = i;
-            host.mutable_inputs().pitch_cmd = 0.45f;
-        } else if (rotate_frame >= 0 && i == rotate_frame + 90) {
-            host.mutable_inputs().pitch_cmd = 0.0f;
-        }
+        pilot.update(host.world(), host.mutable_inputs());
         host.tick_frame(fixed_dt);
     }
 
@@ -66,42 +67,64 @@ int run_headless_benchmark(i32 width, i32 height, i32 frames) {
 } // namespace
 
 int main(int argc, char** argv) {
-    i32 width = 1280;
-    i32 height = 720;
-    bool force_sw = false;
+    RunOptions opts;
     bool headless = false;
+    bool vsync_set = false;
     i32 headless_frames = 300;
 
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
+        const char* a = argv[i];
+        if (std::strcmp(a, "--help") == 0 || std::strcmp(a, "-h") == 0) {
             print_usage(argv[0]);
             return 0;
-        } else if (std::strcmp(argv[i], "--sw") == 0 || std::strcmp(argv[i], "--software") == 0 ||
-                   std::strcmp(argv[i], "--backend=sw") == 0) {
-            force_sw = true;
-        } else if (std::strcmp(argv[i], "--backend=gl") == 0) {
-            force_sw = false;
-        } else if (std::strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
+        } else if (std::strcmp(a, "--sw") == 0 || std::strcmp(a, "--software") == 0 ||
+                   std::strcmp(a, "--backend=sw") == 0) {
+            opts.force_sw = true;
+        } else if (std::strcmp(a, "--backend=gl") == 0) {
+            opts.force_sw = false;
+        } else if (std::strncmp(a, "--quality=", 10) == 0) {
+            if (!parse_quality(a + 10, opts.quality)) {
+                std::fprintf(stderr, "Unknown quality '%s' (auto, low, medium, high)\n", a + 10);
+                return 2;
+            }
+        } else if (std::strcmp(a, "--no-vsync") == 0) {
+            opts.vsync = false;
+            vsync_set = true;
+        } else if (std::strcmp(a, "--vsync") == 0) {
+            opts.vsync = true;
+            vsync_set = true;
+        } else if (std::strcmp(a, "--width") == 0 && i + 1 < argc) {
             i32 v = static_cast<i32>(std::atoi(argv[++i]));
-            if (v >= 320 && v <= 7680) width = v;
-        } else if (std::strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
+            if (v >= 320 && v <= 7680) opts.width = v;
+        } else if (std::strcmp(a, "--height") == 0 && i + 1 < argc) {
             i32 v = static_cast<i32>(std::atoi(argv[++i]));
-            if (v >= 240 && v <= 4320) height = v;
-        } else if (std::strcmp(argv[i], "--headless") == 0) {
+            if (v >= 240 && v <= 4320) opts.height = v;
+        } else if (std::strcmp(a, "--benchmark") == 0) {
+            opts.benchmark_sec = 60.0f;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                f32 sec = static_cast<f32>(std::atof(argv[++i]));
+                if (sec > 0.0f) opts.benchmark_sec = sec;
+            }
+        } else if (std::strcmp(a, "--headless") == 0) {
             headless = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') {
                 i32 f = static_cast<i32>(std::atoi(argv[++i]));
                 if (f > 0) headless_frames = f;
             }
         } else {
-            std::fprintf(stderr, "Unknown option: %s (see --help)\n", argv[i]);
+            std::fprintf(stderr, "Unknown option: %s (see --help)\n", a);
             return 2;
         }
     }
 
     if (headless) {
-        return run_headless_benchmark(width, height, headless_frames);
+        return run_headless(opts.width, opts.height, headless_frames);
     }
 
-    return run_native_windowed(width, height, force_sw);
+    // Benchmarks measure what the GPU can do, so vsync is off unless explicitly requested
+    if (opts.benchmark_sec > 0.0f && !vsync_set) {
+        opts.vsync = false;
+    }
+
+    return run_native_windowed(opts);
 }

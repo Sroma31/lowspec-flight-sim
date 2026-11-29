@@ -11,6 +11,7 @@
 #include "../render/gl33/gl33_backend.hpp"
 #include "../render/software/sw_backend.hpp"
 #include "app_host.hpp"
+#include "benchmark.hpp"
 
 #ifndef GLX_CONTEXT_MAJOR_VERSION_ARB
   #define GLX_CONTEXT_MAJOR_VERSION_ARB     0x2091
@@ -41,31 +42,21 @@ typedef GLXContext (*PFN_glXCreateContextAttribsARB)(Display*, GLXFBConfig, GLXC
 typedef void (*PFN_glXSwapIntervalEXT)(Display*, GLXDrawable, int);
 typedef int  (*PFN_glXSwapIntervalMESA)(unsigned int);
 
+// Single-sampled window framebuffer: anti-aliasing is done in the renderer's
+// offscreen target (per quality preset), and the scaled scene is blitted here.
 GLXFBConfig choose_fbconfig(Display* dpy, int screen) {
-    int attrs_msaa[] = {
+    int attrs[] = {
         GLX_X_RENDERABLE, True, GLX_DRAWABLE_TYPE, GLX_WINDOW_BIT,
         GLX_RENDER_TYPE, GLX_RGBA_BIT, GLX_X_VISUAL_TYPE, GLX_TRUE_COLOR,
         GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8,
         GLX_DEPTH_SIZE, 24, GLX_DOUBLEBUFFER, True,
-        GLX_SAMPLE_BUFFERS, 1, GLX_SAMPLES, 4, None
+        GLX_SAMPLE_BUFFERS, 0, None
     };
-    int attrs_basic[] = {
-        GLX_X_RENDERABLE, True, GLX_DRAWABLE_TYPE, GLX_WINDOW_BIT,
-        GLX_RENDER_TYPE, GLX_RGBA_BIT, GLX_X_VISUAL_TYPE, GLX_TRUE_COLOR,
-        GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8,
-        GLX_DEPTH_SIZE, 24, GLX_DOUBLEBUFFER, True, None
-    };
-    for (int* attrs : {attrs_msaa, attrs_basic}) {
-        int count = 0;
-        GLXFBConfig* list = glXChooseFBConfig(dpy, screen, attrs, &count);
-        if (list && count > 0) {
-            GLXFBConfig fbc = list[0];
-            XFree(list);
-            return fbc;
-        }
-        if (list) XFree(list);
-    }
-    return nullptr;
+    int count = 0;
+    GLXFBConfig* list = glXChooseFBConfig(dpy, screen, attrs, &count);
+    GLXFBConfig fbc = (list && count > 0) ? list[0] : nullptr;
+    if (list) XFree(list);
+    return fbc;
 }
 
 // Tries an explicit OpenGL 3.3 Core context, then 3.3 Compatibility, then a legacy context.
@@ -104,21 +95,26 @@ GLXContext create_gl33_context(Display* dpy, GLXFBConfig fbc) {
     return ctx;
 }
 
-void enable_vsync(Display* dpy, GLXDrawable drawable) {
+void set_swap_interval(Display* dpy, GLXDrawable drawable, int interval) {
     auto swap_ext = reinterpret_cast<PFN_glXSwapIntervalEXT>(
         glXGetProcAddressARB(reinterpret_cast<const GLubyte*>("glXSwapIntervalEXT")));
     if (swap_ext) {
-        swap_ext(dpy, drawable, 1);
+        swap_ext(dpy, drawable, interval);
         return;
     }
     auto swap_mesa = reinterpret_cast<PFN_glXSwapIntervalMESA>(
         glXGetProcAddressARB(reinterpret_cast<const GLubyte*>("glXSwapIntervalMESA")));
-    if (swap_mesa) swap_mesa(1);
+    if (swap_mesa) swap_mesa(static_cast<unsigned int>(interval));
 }
 
 } // namespace
 
-int run_native_windowed(i32 width, i32 height, bool force_sw) {
+int run_native_windowed(const RunOptions& opts) {
+    const i32 width = opts.width;
+    const i32 height = opts.height;
+    const bool force_sw = opts.force_sw;
+    const bool benchmark = opts.benchmark_sec > 0.0f;
+
     Display* dpy = XOpenDisplay(nullptr);
     if (!dpy) {
         std::fprintf(stderr, "Cannot open X display.\n");
@@ -165,7 +161,9 @@ int run_native_windowed(i32 width, i32 height, bool force_sw) {
     if (fbc) {
         glc = create_gl33_context(dpy, fbc);
         if (glc && glXMakeCurrent(dpy, win, glc)) {
-            enable_vsync(dpy, win);
+            set_swap_interval(dpy, win, opts.vsync ? 1 : 0);
+            gl_backend.set_quality(opts.quality);
+            gl_backend.set_auto_adjust(!benchmark);
             if (gl_backend.init(width, height)) {
                 active_backend = &gl_backend;
             }
@@ -194,6 +192,8 @@ int run_native_windowed(i32 width, i32 height, bool force_sw) {
     bool key_left = false, key_right = false, key_f = false, key_g = false, key_r = false;
     bool running = true;
     f64 prev_t = now_sec();
+    BenchmarkPilot pilot;
+    BenchmarkRecorder recorder;
 
     while (running) {
         while (XPending(dpy) > 0) {
@@ -224,6 +224,8 @@ int run_native_windowed(i32 width, i32 height, bool force_sw) {
                     host.mutable_debug_flags().show_dirty_rects = !host.mutable_debug_flags().show_dirty_rects;
                 if (ks == XK_F3 && pressed)
                     host.mutable_debug_flags().camera_follow = !host.mutable_debug_flags().camera_follow;
+                if (ks == XK_F4 && pressed && !benchmark)
+                    active_backend->cycle_quality();
             }
         }
 
@@ -232,14 +234,23 @@ int run_native_windowed(i32 width, i32 height, bool force_sw) {
         prev_t = curr_t;
 
         ControlInputs& in = host.mutable_inputs();
-        in.throttle_delta = (key_w ? 1.0f : 0.0f) - (key_s ? 1.0f : 0.0f);
-        in.pitch_cmd      = (key_down ? 1.0f : 0.0f) - (key_up ? 1.0f : 0.0f);
-        in.roll_cmd       = (key_right ? 1.0f : 0.0f) - (key_left ? 1.0f : 0.0f);
-        in.toggle_flaps   = key_f;
-        in.toggle_gear    = key_g;
-        in.reset_flight   = key_r;
+        if (benchmark) {
+            pilot.update(host.world(), in);
+        } else {
+            in.throttle_delta = (key_w ? 1.0f : 0.0f) - (key_s ? 1.0f : 0.0f);
+            in.pitch_cmd      = (key_down ? 1.0f : 0.0f) - (key_up ? 1.0f : 0.0f);
+            in.roll_cmd       = (key_right ? 1.0f : 0.0f) - (key_left ? 1.0f : 0.0f);
+            in.toggle_flaps   = key_f;
+            in.toggle_gear    = key_g;
+            in.reset_flight   = key_r;
+        }
 
         host.tick_frame(dt);
+
+        if (benchmark) {
+            recorder.add_frame(dt * 1000.0, host.telemetry(), host.world().sim_time_sec);
+            if (host.world().sim_time_sec >= static_cast<f64>(opts.benchmark_sec)) running = false;
+        }
 
         if (active_backend == &gl_backend) {
             glXSwapBuffers(dpy, win);
@@ -257,6 +268,14 @@ int run_native_windowed(i32 width, i32 height, bool force_sw) {
             XFlush(dpy);
             usleep(1000);
         }
+    }
+
+    if (benchmark) {
+        const bool gl = (active_backend == &gl_backend);
+        char qline[128];
+        format_quality_line(qline, sizeof(qline), gl ? &gl_backend.settings() : nullptr, opts.quality);
+        recorder.print_report(gl ? "OpenGL 3.3" : "CPU software", active_backend->device_name(), qline,
+                              width, height, opts.benchmark_sec, opts.vsync);
     }
 
     if (glc) { glXMakeCurrent(dpy, None, nullptr); glXDestroyContext(dpy, glc); }

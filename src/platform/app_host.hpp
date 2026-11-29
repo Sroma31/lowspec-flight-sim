@@ -9,10 +9,12 @@
 class AppHost {
 public:
     void init(IRenderBackend* backend, i32 width, i32 height) {
+        // The backend must already be initialized by the caller (it may need a GL context
+        // and may fall back to another backend); only sync its size here.
         backend_ = backend;
         world_.init();
         if (backend_) {
-            backend_->init(width, height);
+            backend_->resize(width, height);
         }
     }
 

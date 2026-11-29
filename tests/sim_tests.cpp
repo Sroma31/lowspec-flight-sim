@@ -3,6 +3,7 @@
 
 #include "core/terrain.hpp"
 #include "core/types.hpp"
+#include "render/quality.hpp"
 #include "render/software/sw_backend.hpp"
 #include "sim/sim_world.hpp"
 
@@ -363,6 +364,66 @@ void test_software_renderer_smoke() {
           left_rock, right_rock);
 }
 
+void test_quality_presets() {
+    GraphicsSettings lo = settings_for_preset(QualityPreset::Low);
+    GraphicsSettings me = settings_for_preset(QualityPreset::Medium);
+    GraphicsSettings hi = settings_for_preset(QualityPreset::High);
+    CHECK(lo.render_scale < me.render_scale && me.render_scale <= hi.render_scale, "render scale must grow with quality");
+    CHECK(lo.msaa_samples <= me.msaa_samples && me.msaa_samples <= hi.msaa_samples, "MSAA must grow with quality");
+    CHECK(lo.shadow_res == 0 && hi.shadow_res > 0, "Low has no shadow map, High has one");
+    CHECK(!lo.detail_shading && hi.detail_shading, "detail shading only on High");
+
+    QualityPreset q = QualityPreset::High;
+    CHECK(parse_quality("LOW", q) && q == QualityPreset::Low, "parse LOW");
+    CHECK(parse_quality("medium", q) && q == QualityPreset::Medium, "parse medium");
+    CHECK(parse_quality("Auto", q) && q == QualityPreset::Auto, "parse Auto");
+    CHECK(!parse_quality("ultra", q), "unknown preset must be rejected");
+}
+
+void test_quality_from_gpu_name() {
+    struct Case { const char* vendor; const char* renderer; QualityPreset expected; };
+    const Case cases[] = {
+        {"Mesa", "llvmpipe (LLVM 20.1.2, 256 bits)", QualityPreset::Low},
+        {"Microsoft Corporation", "GDI Generic", QualityPreset::Low},
+        {"Intel", "Intel(R) HD Graphics 3000", QualityPreset::Low},
+        {"Intel", "Mesa Intel(R) HD Graphics 4000 (IVB GT2)", QualityPreset::Low},
+        {"Broadcom", "V3D 4.2", QualityPreset::Low},
+        {"Intel", "Mesa Intel(R) UHD Graphics 620 (KBL GT2)", QualityPreset::Medium},
+        {"Intel", "Intel(R) Iris(R) Xe Graphics", QualityPreset::High},
+        {"ATI Technologies Inc.", "AMD Radeon(TM) R5 Graphics", QualityPreset::Medium},
+        {"NVIDIA Corporation", "NVIDIA GeForce GTX 1050/PCIe/SSE2", QualityPreset::High},
+        {"ATI Technologies Inc.", "AMD Radeon RX 580", QualityPreset::High},
+        {"AMD", "AMD Radeon Graphics (renoir, LLVM 15.0.7)", QualityPreset::Medium},
+        {"Unknown", "Some Future GPU", QualityPreset::Medium},
+    };
+    for (const Case& c : cases) {
+        QualityPreset got = preset_from_gpu_name(c.vendor, c.renderer);
+        CHECK(got == c.expected, "'%s' -> %s, expected %s", c.renderer, quality_name(got), quality_name(c.expected));
+    }
+}
+
+void test_auto_quality_governor() {
+    AutoQualityGovernor gov;
+    bool dropped = false;
+    for (int i = 0; i < 600 && !dropped; ++i) dropped = gov.feed(16.7, 9.0, QualityPreset::High); // GPU fine
+    CHECK(!dropped, "must not step down when the GPU keeps up");
+
+    gov.reset();
+    int frames = 0;
+    while (!gov.feed(33.0, 25.0, QualityPreset::High) && frames < 1000) ++frames; // GPU too slow
+    CHECK(frames < 300, "should step down within a few seconds of sustained slowness (%d frames)", frames);
+
+    gov.reset();
+    bool any = false;
+    for (int i = 0; i < 600; ++i) any |= gov.feed(40.0, -1.0, QualityPreset::Low); // already lowest
+    CHECK(!any, "Low is the floor");
+
+    gov.reset();
+    frames = 0;
+    while (!gov.feed(30.0, -1.0, QualityPreset::Medium) && frames < 1000) ++frames; // no timers: frame time
+    CHECK(frames < 300, "frame-time fallback should also step down (%d frames)", frames);
+}
+
 } // namespace
 
 int main() {
@@ -384,6 +445,9 @@ int main() {
         {"crash_and_reset", test_crash_and_reset},
         {"worlds_are_independent_and_deterministic", test_worlds_are_independent_and_deterministic},
         {"software_renderer_smoke", test_software_renderer_smoke},
+        {"quality_presets", test_quality_presets},
+        {"quality_from_gpu_name", test_quality_from_gpu_name},
+        {"auto_quality_governor", test_auto_quality_governor},
     };
 
     for (const Test& t : tests) {

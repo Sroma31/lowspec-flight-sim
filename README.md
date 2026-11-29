@@ -1,11 +1,13 @@
 # Low-Spec Flight Sim
 
-Simulatore di volo acrobatico in C++17 senza dipendenze esterne, pensato per PC modesti.
+Simulatore di volo acrobatico in C++17 senza dipendenze esterne, pensato per girare su PC
+con GPU modeste (grafiche integrate, portatili economici, mini-PC).
 Si decolla dall'isola, si eseguono acrobazie per fare punti (con moltiplicatore combo) e si
 riatterra sul piazzale per fare rifornimento.
 
-- **Renderer OpenGL 3.3** (ombre PCF, nebbia, MSAA) con **fallback automatico** al renderer CPU.
-- **Renderer CPU** stile voxel/Comanche, ~6 ms a 1280×720 su un core.
+- **Renderer OpenGL 3.3** con **preset di qualità** (Low / Medium / High / Auto) che scalano
+  risoluzione 3D, antialiasing, ombre e complessità degli shader.
+- **Renderer CPU** stile voxel/Comanche come rete di sicurezza se OpenGL 3.3 non è disponibile.
 - Simulazione a 60 Hz fissi con interpolazione, separata da OS e grafica (`sim_core`).
 - Windows (Win32 + WGL) e Linux (X11 + GLX).
 
@@ -20,6 +22,7 @@ riatterra sul piazzale per fare rifornimento.
 | F | Flap 0 / 15° |
 | R | Reset sulla pista 09 |
 | F2 / F3 | Wireframe / camera follow |
+| F4 | Cambia qualità grafica: Auto → Low → Medium → High |
 | Esc | Esci |
 
 ## Punteggio
@@ -44,6 +47,31 @@ Ogni acrobazia aumenta il moltiplicatore combo (fino a ×5); la combo scade dopo
 Gli atterraggi valgono punti solo se durante il volo si è saliti oltre 25 m dal suolo.
 Il carburante dura ~100 s a manetta piena; si rifornisce fermi sul piazzale/pista.
 
+## Qualità grafica
+
+| Preset | Risoluzione 3D | Antialiasing | Ombre | Shading |
+|---|---|---|---|---|
+| Low | 50% | no | solo ombra a macchia sotto l'aereo | semplice |
+| Medium | 75% | MSAA 2× | shadow map 1024 (4 campioni) | semplice |
+| High | 100% | MSAA 4× | shadow map 1024 (PCF 3×3) | dettagliato (rumore procedurale, schiuma) |
+
+La scena 3D viene disegnata in un buffer alla risoluzione del preset e poi ingrandita;
+l'HUD è sempre a risoluzione piena. In **Auto** (predefinito) il preset iniziale è scelto dal
+nome della GPU (grafiche integrate vecchie e renderer software → Low, integrate recenti → Medium,
+schede dedicate → High) e, se la GPU non regge ~60 FPS, il gioco scende di un preset da solo.
+Il pannello in alto a destra mostra FPS, tempo GPU misurato e il preset attivo.
+
+### Benchmark
+
+```sh
+./lowspec_sim --benchmark            # 60 s di volo automatico, vsync off
+./lowspec_sim --benchmark 30 --quality=low
+```
+
+Un pilota automatico vola sempre lo stesso percorso (decollo e giro dell'isola); alla fine
+viene stampato un report con FPS medi, 1% low e tempo GPU per passata (ombre, scena,
+upscale, HUD), utile per confrontare preset e macchine.
+
 ## Build
 
 **CMake (consigliato)**
@@ -66,7 +94,10 @@ Di default il binario usa solo il set base x86-64 (SSE2) e gira anche su CPU sen
 --width <px> / --height <px>   Dimensione finestra (default 1280x720)
 --backend=gl | --backend=sw    Renderer (gl con fallback automatico, sw = CPU)
 --sw                           Uguale a --backend=sw
---headless [N]                 N frame senza finestra (benchmark), poi esce
+--quality=auto|low|medium|high Qualità grafica (default auto)
+--no-vsync                     Disattiva la sincronizzazione verticale
+--benchmark [sec]              Percorso automatico + report prestazioni, poi esce
+--headless [N]                 N frame senza finestra (renderer CPU), poi esce
 ```
 
 ## Struttura

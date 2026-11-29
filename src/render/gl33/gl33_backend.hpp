@@ -32,6 +32,15 @@ public:
                 const RenderDebugFlags& flags,
                 FrameTelemetry& telemetry) override;
 
+    void set_quality(QualityPreset preset) override;
+    void cycle_quality() override;
+    QualityPreset active_quality() const override { return settings_.preset; }
+    const char* device_name() const override { return device_name_; }
+    const GraphicsSettings& settings() const { return settings_; }
+    QualityPreset requested_quality() const { return requested_quality_; }
+    // Disable runtime auto step-down (used by --benchmark so results stay comparable)
+    void set_auto_adjust(bool enabled) { auto_adjust_ = enabled; }
+
     const u32* framebuffer_argb() const override { return nullptr; }
     i32 width() const override { return width_; }
     i32 height() const override { return height_; }
@@ -39,7 +48,18 @@ public:
 private:
     MeshGL upload_mesh(const std::vector<Vertex3D>& verts);
     void destroy_mesh(MeshGL& m);
-    bool init_shadow_map();
+    bool init_shadow_map(i32 res);
+    void destroy_shadow_map();
+    void apply_settings(const GraphicsSettings& s);
+    bool create_scene_targets();
+    void destroy_scene_targets();
+    void bind_program_3d(bool detail);
+
+    // GPU timer queries (ring of in-flight frames, read back without stalling)
+    enum GpuPass { PASS_SHADOW = 0, PASS_SCENE, PASS_POST, PASS_HUD, PASS_COUNT };
+    void begin_gpu_pass(GpuPass pass);
+    void end_gpu_pass();
+    void collect_gpu_timings(FrameTelemetry& telemetry);
 
     void build_sky_dome();
     void build_world_mesh();
@@ -75,8 +95,36 @@ private:
     f32 smooth_roll_  = 0.0f;
     f32 smooth_cam_ground_ = 0.0f;
 
-    // Directional Shadow Map resources (1024x1024 PCF)
-    static constexpr i32 SHADOW_RES = 1024;
+    // Quality settings (render scale, MSAA, shadows, shader detail)
+    QualityPreset requested_quality_ = QualityPreset::Auto;
+    GraphicsSettings settings_ = settings_for_preset(QualityPreset::High);
+    AutoQualityGovernor governor_;
+    char device_name_[96] = "OpenGL";
+    char vendor_name_[64] = "";
+    bool auto_adjust_ = true; // Auto mode may step down at runtime
+
+    // Offscreen scene target: 3D is rendered at render_scale (optionally MSAA),
+    // resolved and upscaled to the window; the HUD is then drawn at native resolution.
+    bool use_scene_target_ = false;
+    i32 scene_w_ = 0;
+    i32 scene_h_ = 0;
+    GLuint scene_fbo_ = 0;
+    GLuint scene_color_rb_ = 0;
+    GLuint scene_depth_rb_ = 0;
+    GLuint resolve_fbo_ = 0;      // only used with MSAA
+    GLuint resolve_color_rb_ = 0;
+
+    // GPU timers
+    static constexpr i32 QUERY_FRAMES = 4;
+    bool timers_supported_ = false;
+    GLuint gpu_queries_[QUERY_FRAMES][PASS_COUNT] = {};
+    bool gpu_query_issued_[QUERY_FRAMES][PASS_COUNT] = {};
+    i32 query_frame_ = 0;
+    bool query_active_ = false;
+    f64 gpu_pass_ms_[PASS_COUNT] = {-1.0, -1.0, -1.0, -1.0};
+
+    // Directional Shadow Map resources (PCF)
+    i32 shadow_res_ = 0;
     bool shadows_enabled_ = false;
     GLuint shadow_fbo_ = 0;
     GLuint shadow_tex_ = 0;
@@ -84,7 +132,9 @@ private:
     GLint loc_shadow_light_vp_ = -1;
     GLint loc_shadow_model_ = -1;
 
-    // Main 3D Shader
+    // Main 3D Shader (two variants: full detail / low-spec), prog_3d_ is the active one
+    GLuint prog_3d_hi_ = 0;
+    GLuint prog_3d_lo_ = 0;
     GLuint prog_3d_ = 0;
     GLint loc_vp_ = -1;
     GLint loc_light_vp_ = -1;

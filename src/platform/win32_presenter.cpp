@@ -7,11 +7,15 @@
 #include "../render/gl33/gl33_backend.hpp"
 #include "../render/software/sw_backend.hpp"
 #include "app_host.hpp"
+#include "benchmark.hpp"
+#include <cstdio>
 
 namespace {
 
 AppHost* g_host = nullptr;
+IRenderBackend* g_backend = nullptr;
 bool g_running = true;
+bool g_benchmark = false;
 
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
@@ -24,6 +28,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_host->mutable_debug_flags().show_dirty_rects = !g_host->mutable_debug_flags().show_dirty_rects;
             else if (wp == VK_F3 && g_host)
                 g_host->mutable_debug_flags().camera_follow = !g_host->mutable_debug_flags().camera_follow;
+            else if (wp == VK_F4 && g_backend && !g_benchmark)
+                g_backend->cycle_quality();
             return 0;
         case WM_CLOSE:
         case WM_DESTROY:
@@ -52,7 +58,13 @@ void poll_win32_inputs(HWND hwnd, ControlInputs& in) {
 
 } // namespace
 
-int run_native_windowed(i32 width, i32 height, bool force_sw) {
+int run_native_windowed(const RunOptions& opts) {
+    const i32 width = opts.width;
+    const i32 height = opts.height;
+    const bool force_sw = opts.force_sw;
+    const bool benchmark = opts.benchmark_sec > 0.0f;
+    g_benchmark = benchmark;
+
     HINSTANCE hinst = GetModuleHandleA(nullptr);
 
     WNDCLASSA wc = {};
@@ -100,8 +112,10 @@ int run_native_windowed(i32 width, i32 height, bool force_sw) {
             typedef BOOL (WINAPI* PFNWGLSWAPINTERVALEXTPROC)(int);
             auto wglSwapInterval = reinterpret_cast<PFNWGLSWAPINTERVALEXTPROC>(
                 reinterpret_cast<void*>(wglGetProcAddress("wglSwapIntervalEXT")));
-            if (wglSwapInterval) wglSwapInterval(1);
+            if (wglSwapInterval) wglSwapInterval(opts.vsync ? 1 : 0);
 
+            gl_backend.set_quality(opts.quality);
+            gl_backend.set_auto_adjust(!benchmark);
             if (gl_backend.init(width, height)) {
                 active_backend = &gl_backend;
             }
@@ -117,6 +131,9 @@ int run_native_windowed(i32 width, i32 height, bool force_sw) {
 
     AppHost host;
     g_host = &host;
+    g_backend = active_backend;
+    BenchmarkPilot pilot;
+    BenchmarkRecorder recorder;
     host.init(active_backend, width, height);
 
     LARGE_INTEGER freq, prev_t, curr_t;
@@ -136,8 +153,17 @@ int run_native_windowed(i32 width, i32 height, bool force_sw) {
         f64 dt = static_cast<f64>(curr_t.QuadPart - prev_t.QuadPart) / static_cast<f64>(freq.QuadPart);
         prev_t = curr_t;
 
-        poll_win32_inputs(hwnd, host.mutable_inputs());
+        if (benchmark) {
+            pilot.update(host.world(), host.mutable_inputs());
+        } else {
+            poll_win32_inputs(hwnd, host.mutable_inputs());
+        }
         host.tick_frame(dt);
+
+        if (benchmark) {
+            recorder.add_frame(dt * 1000.0, host.telemetry(), host.world().sim_time_sec);
+            if (host.world().sim_time_sec >= static_cast<f64>(opts.benchmark_sec)) g_running = false;
+        }
 
         if (active_backend == &gl_backend) {
             SwapBuffers(hdc);
@@ -156,12 +182,21 @@ int run_native_windowed(i32 width, i32 height, bool force_sw) {
         }
     }
 
+    if (benchmark) {
+        const bool gl = (active_backend == &gl_backend);
+        char qline[128];
+        format_quality_line(qline, sizeof(qline), gl ? &gl_backend.settings() : nullptr, opts.quality);
+        recorder.print_report(gl ? "OpenGL 3.3" : "CPU software", active_backend->device_name(), qline,
+                              width, height, opts.benchmark_sec, opts.vsync);
+    }
+
     if (hglrc) {
         wglMakeCurrent(nullptr, nullptr);
         wglDeleteContext(hglrc);
     }
     ReleaseDC(hwnd, hdc);
     g_host = nullptr;
+    g_backend = nullptr;
     return 0;
 }
 

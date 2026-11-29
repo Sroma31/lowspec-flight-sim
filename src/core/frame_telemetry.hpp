@@ -14,6 +14,13 @@ struct FrameTelemetry {
     f64 last_render_ms = 0.0;
     f64 dt_remainder_sec = 0.0;
 
+    // GPU time per render pass from timer queries (ms). Negative = not available.
+    f64 gpu_shadow_ms = -1.0;
+    f64 gpu_scene_ms  = -1.0;
+    f64 gpu_post_ms   = -1.0; // MSAA resolve + upscale blit
+    f64 gpu_hud_ms    = -1.0;
+    f64 gpu_total_ms  = -1.0;
+
     u32 dirty_rect_count = 0;
     f32 dirty_pixel_pct = 0.0f;
 
