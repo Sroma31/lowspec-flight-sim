@@ -7,9 +7,7 @@
 
 namespace {
 
-struct Vec3 {
-    f32 x, y, z;
-};
+using Vec3 = Vec3f;
 
 inline Vec3 v_add(Vec3 a, Vec3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
 inline Vec3 v_scale(Vec3 a, f32 s) { return {a.x * s, a.y * s, a.z * s}; }
@@ -98,6 +96,11 @@ constexpr HullSample AIRFRAME_HULL[] = {
     { "HORIZONTAL TAIL",-7.65f,  3.10f,  0.32f }, // Right elevator tip
     { "HORIZONTAL TAIL",-7.65f, -3.10f,  0.32f }  // Left elevator tip
 };
+
+// Max nose-up attitude (sine of pitch, ~8 deg) while rolling on the main wheels.
+// The tail cone (-8.6 m aft) touches the runway at ~8.8 deg, so this limit keeps
+// a full-back-stick takeoff roll from ending in a tail strike.
+constexpr f32 MAX_GROUND_PITCH_SIN = 0.14f;
 
 // Tricycle landing gear contact points relative to aircraft center
 constexpr HullSample WHEEL_HULL[] = {
@@ -207,50 +210,55 @@ bool check_airframe_collision(Vec3 pos, Vec3 fwd, Vec3 right, Vec3 up,
 void SimWorld::trigger_stunt(const char* name, u32 base_points) {
     u32 awarded = base_points * combo_multiplier;
     score += awarded;
-    gates_cleared++; // tracks total aerobatic tricks & landings completed
+    tricks_completed++; // aerobatic tricks & scored landings
     combo_timer = 6.5f;
     combo_multiplier = std::min(combo_multiplier + 1u, 5u);
     std::snprintf(stunt_callout, sizeof(stunt_callout), "%s +%u", name, awarded);
     stunt_callout_timer = 3.0f;
 }
 
+void SimWorld::add_continuous_score(f32 points) {
+    // Accumulate fractional points so per-tick rates (e.g. 110 pts/s * 1/60 s)
+    // are not truncated to whole numbers every tick.
+    score_fraction += points;
+    if (score_fraction >= 1.0f) {
+        u32 whole = static_cast<u32>(score_fraction);
+        score += whole;
+        score_fraction -= static_cast<f32>(whole);
+    }
+}
+
 void step_physics_soa(SimWorld& world, f32 dt) {
-    static bool prev_flaps_key = false;
-    static bool flaps_deployed = false;
-    static bool prev_gear_key  = false;
-    static bool gear_deployed  = true;
-    static bool crashed        = false;
-    static bool grounded       = true;
-    static f32 liftoff_grace_timer = 0.0f;
-    static f32 max_flight_agl      = 0.0f;
-
-    // Virtual stick state (adapts dynamically between Landing Mode and Stunt Mode)
-    static f32 stick_roll  = 0.0f;
-    static f32 stick_pitch = 0.0f;
-
-    // Orthonormal 3D aircraft body basis in Sim world space (+X East, +Y North, +Z Up)
-    static Vec3 body_fwd   = {1.0f, 0.0f, 0.0f};
-    static Vec3 body_right = {0.0f, -1.0f, 0.0f};
-    static Vec3 body_up    = {0.0f, 0.0f, 1.0f};
-
-    // Angular rates (rad/s)
-    static f32 roll_rate       = 0.0f;
-    static f32 pitch_rate      = 0.0f;
-    static f32 yaw_rate        = 0.0f;
-    static f32 world_turn_rate = 0.0f;
-
-    // Aerobatic maneuver tracking accumulators
-    static f32 accum_roll          = 0.0f;
-    static f32 accum_pitch         = 0.0f;
-    static f32 peak_pitch_abs      = 0.0f;
-    static f32 min_climb_speed     = 999.0f;
-    static f32 entry_yaw           = 0.0f;
-    static f32 entry_z             = 0.0f;
-    static bool went_inverted      = false;
-    static bool reached_vertical   = false;
-    static bool hammerhead_pivoted = false;
-    static f32 inverted_hold_sec   = 0.0f;
-    static f32 knife_hold_sec      = 0.0f;
+    // All persistent flight-model state lives in SimWorld (see PlayerFlightState)
+    PlayerFlightState& fs = world.flight;
+    bool& prev_flaps_key       = fs.prev_flaps_key;
+    bool& flaps_deployed       = fs.flaps_deployed;
+    bool& prev_gear_key        = fs.prev_gear_key;
+    bool& gear_deployed        = fs.gear_deployed;
+    bool& crashed              = fs.crashed;
+    bool& grounded             = fs.grounded;
+    f32& liftoff_grace_timer   = fs.liftoff_grace_timer;
+    f32& max_flight_agl        = fs.max_flight_agl;
+    f32& stick_roll            = fs.stick_roll;
+    f32& stick_pitch           = fs.stick_pitch;
+    Vec3& body_fwd             = fs.body_fwd;
+    Vec3& body_right           = fs.body_right;
+    Vec3& body_up              = fs.body_up;
+    f32& roll_rate             = fs.roll_rate;
+    f32& pitch_rate            = fs.pitch_rate;
+    f32& yaw_rate              = fs.yaw_rate;
+    f32& world_turn_rate       = fs.world_turn_rate;
+    f32& accum_roll            = fs.accum_roll;
+    f32& accum_pitch           = fs.accum_pitch;
+    f32& peak_pitch_abs        = fs.peak_pitch_abs;
+    f32& min_climb_speed       = fs.min_climb_speed;
+    f32& entry_yaw             = fs.entry_yaw;
+    f32& entry_z               = fs.entry_z;
+    bool& went_inverted        = fs.went_inverted;
+    bool& reached_vertical     = fs.reached_vertical;
+    bool& hammerhead_pivoted   = fs.hammerhead_pivoted;
+    f32& inverted_hold_sec     = fs.inverted_hold_sec;
+    f32& knife_hold_sec        = fs.knife_hold_sec;
 
     auto reset_trick_trackers = [&](f32 cur_yaw, f32 cur_z) {
         accum_roll = 0.0f;
@@ -265,25 +273,7 @@ void step_physics_soa(SimWorld& world, f32 dt) {
     };
 
     if (world.inputs.reset_flight) {
-        body_fwd   = {1.0f, 0.0f, 0.0f};
-        body_right = {0.0f, -1.0f, 0.0f};
-        body_up    = {0.0f, 0.0f, 1.0f};
-        stick_roll = 0.0f;
-        stick_pitch = 0.0f;
-        roll_rate = 0.0f;
-        pitch_rate = 0.0f;
-        yaw_rate = 0.0f;
-        world_turn_rate = 0.0f;
-        flaps_deployed = false;
-        gear_deployed = true;
-        crashed = false;
-        grounded = true;
-        liftoff_grace_timer = 0.0f;
-        max_flight_agl = 0.0f;
-        inverted_hold_sec = 0.0f;
-        knife_hold_sec = 0.0f;
-        reset_trick_trackers(0.0f, 0.0f);
-        world.reset_player();
+        world.reset_player(); // also resets world.flight
         return;
     }
 
@@ -426,20 +416,28 @@ void step_physics_soa(SimWorld& world, f32 dt) {
     const f32 pitch_input = shape_stick_mode(stick_pitch, gear_mode);
 
     bool is_vertical_climb = (!grounded && body_fwd.z > 0.88f);
+    // Once the stall-turn pivot has started, stay in pivot mode until the nose points
+    // (almost) straight down, otherwise control drops out halfway through the turn.
+    bool in_stall_turn = !grounded &&
+                         ((is_vertical_climb && p.airspeed[0] < 24.0f) ||
+                          (fs.stall_turn_active && body_fwd.z > -0.92f && p.airspeed[0] < 34.0f));
+    if (!in_stall_turn) {
+        fs.stall_turn_active = false;
+    }
 
     if (grounded) {
         // Tricycle gear rollout & takeoff rotation
         roll_rate = 0.0f;
         world_turn_rate = 0.0f;
         body_up = {0.0f, 0.0f, 1.0f};
-        body_fwd.z = clampf(body_fwd.z, 0.0f, 0.20f); // max ~11.5 deg rotation on main wheels
+        body_fwd.z = clampf(body_fwd.z, 0.0f, MAX_GROUND_PITCH_SIN);
         body_fwd = v_norm(body_fwd);
         body_right = v_norm(v_cross(body_fwd, body_up));
         body_up = v_norm(v_cross(body_right, body_fwd));
 
         // Elevator pitch authority during takeoff / landing rollout
         f32 rot_factor = clampf((p.airspeed[0] - 18.0f) / 6.0f, 0.0f, 1.0f);
-        if (pitch_input > 0.0f && rot_factor > 0.0f && body_fwd.z < 0.20f) {
+        if (pitch_input > 0.0f && rot_factor > 0.0f && body_fwd.z < MAX_GROUND_PITCH_SIN) {
             f32 target_pitch_rate = pitch_input * 0.78f * rot_factor;
             pitch_rate = lerpf(pitch_rate, target_pitch_rate, clampf(7.5f * dt, 0.0f, 1.0f));
         } else {
@@ -452,9 +450,11 @@ void step_physics_soa(SimWorld& world, f32 dt) {
         // Progressive nosewheel steering so centerline corrections stay smooth
         f32 steer_factor = clampf(p.airspeed[0] / 12.0f, 0.0f, 1.0f);
         yaw_rate = lerpf(yaw_rate, -roll_input * 0.56f * steer_factor, clampf(8.0f * dt, 0.0f, 1.0f));
-    } else if (is_vertical_climb && p.airspeed[0] < 24.0f) {
-        // Hammerhead / Stall Turn: Left/Right pivots around vertical axis at the top of a climb
-        f32 target_roll_rate  = roll_input * 1.8f;
+    } else if (in_stall_turn) {
+        // Hammerhead / Stall Turn: Left/Right pivots the nose over (yaw around the wing-normal
+        // axis) at the top of a climb. Roll is held at zero: rolling while vertical would keep
+        // swinging the pivot axis and the nose would never come down cleanly.
+        f32 target_roll_rate  = 0.0f;
         f32 target_pitch_rate = pitch_input * 2.1f;
         f32 target_yaw_rate   = -roll_input * 2.9f;
 
@@ -465,6 +465,7 @@ void step_physics_soa(SimWorld& world, f32 dt) {
 
         if (std::fabs(raw_roll) > 0.25f) {
             hammerhead_pivoted = true;
+            fs.stall_turn_active = true;
         }
     } else {
         // Stunt Mode (gear_mode = 0) vs. Landing/Takeoff Mode (gear_mode = 1)
@@ -510,6 +511,18 @@ void step_physics_soa(SimWorld& world, f32 dt) {
         world_turn_rate = lerpf(world_turn_rate, target_world_turn, clampf(6.5f * dt, 0.0f, 1.0f));
     }
 
+    // Tail-strike protection close to the ground: the tail cone sits 8.6 m aft, so with the
+    // wheels h metres above the surface the nose can be raised to about asin((h + 1.2) / 8.6).
+    // Holding [DOWN] after rotation (or over-flaring) would otherwise drag the tail.
+    if (!grounded && pitch_rate > 0.0f && body_up.z > 0.5f) {
+        f32 agl_now = p.z[0] - surface_h;
+        f32 tail_limit = (agl_now + 1.0f) / 8.6f;
+        if (tail_limit < 0.9f) {
+            f32 room = clampf((tail_limit - body_fwd.z) / 0.06f, 0.0f, 1.0f);
+            pitch_rate *= room;
+        }
+    }
+
     // Integrate local body rotations around orthonormal axes (gimbal-lock free)
     if (std::fabs(roll_rate) > 1e-5f) {
         body_right = rotate_axis_angle(body_right, body_fwd, roll_rate * dt);
@@ -530,11 +543,28 @@ void step_physics_soa(SimWorld& world, f32 dt) {
         body_up    = rotate_axis_angle(body_up,    world_up, world_turn_rate * dt);
     }
 
+    // Low-speed weathervaning: below stall speed the nose falls toward the ground
+    // instead of hanging in the air (drives the stall turn and stall recovery).
+    const f32 nose_drop_speed = 18.0f;
+    if (!grounded && p.airspeed[0] < nose_drop_speed) {
+        const Vec3 world_down = {0.0f, 0.0f, -1.0f};
+        Vec3 axis = v_cross(body_fwd, world_down);
+        f32 axis_len = std::sqrt(v_dot(axis, axis));
+        if (axis_len > 1e-3f) {
+            axis = v_scale(axis, 1.0f / axis_len);
+            f32 drop_rate = 1.7f * (nose_drop_speed - p.airspeed[0]) / nose_drop_speed;
+            f32 angle = drop_rate * axis_len * dt; // eases off as the nose points down
+            body_fwd   = rotate_axis_angle(body_fwd,   axis, angle);
+            body_right = rotate_axis_angle(body_right, axis, angle);
+            body_up    = rotate_axis_angle(body_up,    axis, angle);
+        }
+    }
+
     // Re-orthonormalize basis every tick
     body_fwd = v_norm(body_fwd);
     if (grounded) {
         body_up = {0.0f, 0.0f, 1.0f};
-        body_fwd.z = clampf(body_fwd.z, 0.0f, 0.20f);
+        body_fwd.z = clampf(body_fwd.z, 0.0f, MAX_GROUND_PITCH_SIN);
         body_fwd = v_norm(body_fwd);
     }
     body_right = v_norm(v_cross(body_fwd, body_up));
@@ -553,13 +583,20 @@ void step_physics_soa(SimWorld& world, f32 dt) {
     p.roll[0]  = new_roll;
 
     // 3. Aerobatic Thrust (requires fuel!), Gravity, Gear/Flap Drag & Lift Forces
-    const f32 max_thrust = 48.0f;
+    // Tuning: thrust-to-weight ~1.1 at sea level. Level top speed ~60 m/s (~118 KT)
+    // clean, ~42 m/s with gear down; in a vertical climb speed decays below 20 m/s,
+    // so loops and hammerheads have to be flown with energy management.
+    const f32 max_thrust = 10.5f;
     const f32 gravity    = 9.81f;
-    f32 thrust_acc = has_fuel ? (p.throttle[0] * max_thrust) : 0.0f;
+
+    // Engine power lapse with altitude: full power up to 600 m, fading to 15%
+    // at 1500 m. Acts as a soft service ceiling (no endless climbs).
+    f32 alt_thrust_scale = clampf(1.0f - (p.z[0] - 600.0f) / 900.0f * 0.85f, 0.15f, 1.0f);
+    f32 thrust_acc = has_fuel ? (p.throttle[0] * max_thrust * alt_thrust_scale) : 0.0f;
 
     f32 gravity_along_nose = -gravity * body_fwd.z;
     // Extended gear (+0.0028) and flaps (+0.0024) provide realistic approach drag
-    f32 drag_coeff = 0.0036f
+    f32 drag_coeff = 0.0030f
                    + p.flaps[0] * 0.0024f
                    + p.gear[0]  * 0.0028f
                    + std::fabs(roll_rate) * 0.0003f;
@@ -655,7 +692,7 @@ void step_physics_soa(SimWorld& world, f32 dt) {
                 gear_deployed = true;
                 p.vz[0] = 0.0f;
                 body_up = {0.0f, 0.0f, 1.0f};
-                body_fwd.z = clampf(body_fwd.z, 0.0f, 0.20f);
+                body_fwd.z = clampf(body_fwd.z, 0.0f, MAX_GROUND_PITCH_SIN);
                 body_fwd = v_norm(body_fwd);
                 body_right = v_norm(v_cross(body_fwd, body_up));
                 body_up = v_norm(v_cross(body_right, body_fwd));
@@ -753,7 +790,7 @@ void step_physics_soa(SimWorld& world, f32 dt) {
     bool is_inverted = (body_up.z < -0.72f && std::fabs(body_fwd.z) < 0.48f);
     if (is_inverted) {
         inverted_hold_sec += dt;
-        world.score += static_cast<u32>(110.0f * static_cast<f32>(world.combo_multiplier) * dt);
+        world.add_continuous_score(110.0f * static_cast<f32>(world.combo_multiplier) * dt);
         if (inverted_hold_sec >= 3.0f) {
             world.trigger_stunt("INVERTED PASS", 400);
             inverted_hold_sec = 0.0f;
@@ -766,7 +803,7 @@ void step_physics_soa(SimWorld& world, f32 dt) {
     bool is_knife_edge = (std::fabs(body_right.z) > 0.82f && std::fabs(body_up.z) < 0.35f && std::fabs(body_fwd.z) < 0.48f);
     if (is_knife_edge) {
         knife_hold_sec += dt;
-        world.score += static_cast<u32>(95.0f * static_cast<f32>(world.combo_multiplier) * dt);
+        world.add_continuous_score(95.0f * static_cast<f32>(world.combo_multiplier) * dt);
         if (knife_hold_sec >= 2.5f) {
             world.trigger_stunt("KNIFE-EDGE PASS", 350);
             knife_hold_sec = 0.0f;
@@ -778,8 +815,8 @@ void step_physics_soa(SimWorld& world, f32 dt) {
     // Continuous Trick C: Low-Altitude Daredevil Buzzing
     bool low_buzz = (agl < 16.0f && p.airspeed[0] > 24.0f);
     if (low_buzz) {
-        u32 rate = is_inverted ? 180u : 75u;
-        world.score += static_cast<u32>(static_cast<f32>(rate * world.combo_multiplier) * dt);
+        f32 rate = is_inverted ? 180.0f : 75.0f;
+        world.add_continuous_score(rate * static_cast<f32>(world.combo_multiplier) * dt);
     }
 
     // Barnstormer Quonset Hangar Clean Fly-Through Bonus
@@ -841,8 +878,8 @@ void step_physics_soa(SimWorld& world, f32 dt) {
                          : (p.gear[0] < 0.05f) ? "GEAR:UP"
                                                : "GEAR:TR";
 
-    f32 brg_deg = std::atan2(-p.y[0], -185.0f - p.x[0]) * (180.0f / PI_F);
-    if (brg_deg < 0.0f) brg_deg += 360.0f;
+    // Compass bearing (0 = North, 90 = East) from the aircraft to the Runway 09 ramp start
+    f32 brg_deg = compass_heading_deg(std::atan2(-p.y[0], -185.0f - p.x[0]));
 
     // Critical Fuel Out / Engine Flameout Banner
     if (!has_fuel) {
@@ -919,6 +956,14 @@ void step_physics_soa(SimWorld& world, f32 dt) {
 }
 
 void SimWorld::reset_player() {
+    // Fresh flight-model state, but keep key edge-detection so a key held
+    // during reset does not fire a spurious toggle on the next tick.
+    const bool held_flaps = flight.prev_flaps_key;
+    const bool held_gear  = flight.prev_gear_key;
+    flight = PlayerFlightState{};
+    flight.prev_flaps_key = held_flaps;
+    flight.prev_gear_key  = held_gear;
+
     planes.x[0] = -185.0f;
     planes.y[0] = 0.0f;
     planes.z[0] = 0.0f;
@@ -945,25 +990,21 @@ void SimWorld::reset_player() {
 
     combo_multiplier = 1;
     combo_timer = 0.0f;
-    in_steep_dive = false;
-    dive_start_z = 0.0f;
     stunt_callout_timer = 0.0f;
     stunt_callout[0] = '\0';
-    current_gate_idx = 0;
-    gates_cleared = 0;
+    tricks_completed = 0;
 
     std::snprintf(status_msg, sizeof(status_msg), "RAMP [GEAR:DN] FUEL:100%% | [W] THR [G] STUNT");
 }
 
 void SimWorld::init() {
     internal_tick = 0;
+    sim_time_sec = 0.0;
     score = 0;
-    current_gate_idx = 0;
-    gates_cleared = 0;
+    score_fraction = 0.0f;
+    tricks_completed = 0;
     combo_multiplier = 1;
     combo_timer = 0.0f;
-    in_steep_dive = false;
-    dive_start_z = 0.0f;
     stunt_callout_timer = 0.0f;
     stunt_callout[0] = '\0';
     inputs = {};
@@ -997,10 +1038,8 @@ void SimWorld::init() {
         }
     }
 
+    flight = PlayerFlightState{};
     reset_player();
-
-    // Open sky for freestyle aerobatics
-    obstacles.count = 0;
 
     clouds.count = MAX_CLOUDS;
     for (u32 i = 0; i < clouds.count; ++i) {
@@ -1028,14 +1067,12 @@ void SimWorld::publish_snapshot() {
     out.wind_x = wind_x;
     out.wind_y = wind_y;
     out.score = score;
-    out.current_gate_idx = current_gate_idx;
-    out.gates_cleared = gates_cleared;
+    out.tricks_completed = tricks_completed;
     out.combo_multiplier = combo_multiplier;
     out.combo_timer = combo_timer;
     std::snprintf(out.stunt_callout, sizeof(out.stunt_callout), "%s", stunt_callout);
     out.stunt_callout_timer = stunt_callout_timer;
     out.plane_count = std::min<u32>(planes.count, MAX_PLANES);
-    out.obstacle_count = 0;
     out.cloud_count = std::min<u32>(clouds.count, MAX_CLOUDS);
     std::snprintf(out.status_msg, sizeof(out.status_msg), "%s", status_msg);
 
@@ -1079,6 +1116,7 @@ void SimWorld::publish_snapshot() {
 
 void SimWorld::step(f32 dt) {
     ++internal_tick;
+    sim_time_sec += static_cast<f64>(dt);
     step_physics_soa(*this, dt);
 
     if (slow_execrate > 0 && (internal_tick % slow_execrate) == 0) {

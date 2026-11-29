@@ -13,7 +13,7 @@ void step_subsystems_slow(SimWorld& world, f32 slow_dt) {
     }
 
     // 2. Smooth atmospheric wind oscillation
-    f32 t = static_cast<f32>(world.internal_tick) * 0.0166667f;
+    f32 t = static_cast<f32>(world.sim_time_sec);
     world.wind_x = 2.2f + std::sin(t * 0.15f) * 1.4f;
     world.wind_y = -0.8f + std::cos(t * 0.11f) * 1.2f;
 

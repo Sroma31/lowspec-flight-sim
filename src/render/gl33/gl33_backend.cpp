@@ -635,11 +635,7 @@ GL33Backend::~GL33Backend() {
     destroy_mesh(mesh_prop_disc_);
     destroy_mesh(mesh_wing_trail_);
     destroy_mesh(mesh_shadow_);
-    destroy_mesh(mesh_ring_);
     destroy_mesh(mesh_cloud_);
-    destroy_mesh(mesh_arch_);
-    destroy_mesh(mesh_pylon_);
-    destroy_mesh(mesh_knife_gate_);
     if (shadow_tex_) glDeleteTextures(1, &shadow_tex_);
     if (shadow_fbo_ && gl_.DeleteFramebuffers) gl_.DeleteFramebuffers(1, &shadow_fbo_);
     if (prog_shadow_) gl_.DeleteProgram(prog_shadow_);
@@ -755,11 +751,7 @@ bool GL33Backend::init(i32 width, i32 height) {
     build_prop_disc_mesh();
     build_wing_trail_mesh();
     build_shadow_mesh();
-    build_ring_mesh();
     build_cloud_mesh();
-    build_arch_mesh();
-    build_pylon_mesh();
-    build_knife_gate_mesh();
 
     glEnable(GL_DEPTH_TEST);
     glEnable(GL_BLEND);
@@ -1150,11 +1142,6 @@ void GL33Backend::build_shadow_mesh() {
     mesh_shadow_ = upload_mesh(v);
 }
 
-void GL33Backend::build_ring_mesh() {
-    std::vector<Vertex3D> v;
-    push_tri(v, 0,0,0, 0,0,0, 0,0,0, 1,1,1, 0);
-    mesh_ring_ = upload_mesh(v);
-}
 
 void GL33Backend::build_cloud_mesh() {
     std::vector<Vertex3D> v;
@@ -1171,23 +1158,8 @@ void GL33Backend::build_cloud_mesh() {
     mesh_cloud_ = upload_mesh(v);
 }
 
-void GL33Backend::build_arch_mesh() {
-    std::vector<Vertex3D> v;
-    push_tri(v, 0,0,0, 0,0,0, 0,0,0, 1,1,1, 0);
-    mesh_arch_ = upload_mesh(v);
-}
 
-void GL33Backend::build_pylon_mesh() {
-    std::vector<Vertex3D> v;
-    push_tri(v, 0,0,0, 0,0,0, 0,0,0, 1,1,1, 0);
-    mesh_pylon_ = upload_mesh(v);
-}
 
-void GL33Backend::build_knife_gate_mesh() {
-    std::vector<Vertex3D> v;
-    push_tri(v, 0,0,0, 0,0,0, 0,0,0, 1,1,1, 0);
-    mesh_knife_gate_ = upload_mesh(v);
-}
 
 void GL33Backend::draw_mesh(const MeshGL& m, const f32* model_mat4,
                             f32 tint_r, f32 tint_g, f32 tint_b, f32 alpha, f32 unlit) {
@@ -1472,7 +1444,7 @@ void GL33Backend::render(const SimSnapshot& snap,
 
     if (snap.plane_count > 0) {
         const RenderPlane& pl = snap.planes[0];
-        i32 hdg = static_cast<i32>((yaw * 180.0f / PI_F) + 360.0f) % 360;
+        i32 hdg = static_cast<i32>(compass_heading_deg(yaw) + 0.5f) % 360;
         f32 fuel = clampf(pl.fuel, 0.0f, 1.0f);
         i32 fuel_pct = static_cast<i32>(fuel * 100.0f + 0.5f);
         bool low_fuel = (fuel <= 0.22f);
@@ -1482,7 +1454,7 @@ void GL33Backend::render(const SimSnapshot& snap,
         std::snprintf(l1, sizeof(l1), "SPD:%3.0f KT  ALT:%4.0f M  HDG:%03d", pl.airspeed * 1.94f, sz, hdg);
         std::snprintf(l2, sizeof(l2), "THR:%3.0f%%   FLP:%s   TRICKS:%u  SCORE:%u",
                       throttle * 100.0f, pl.flaps > 0.5f ? "15" : "00",
-                      snap.gates_cleared, snap.score);
+                      snap.tricks_completed, snap.score);
         std::snprintf(l3, sizeof(l3), "%s", pl.stalled ? "!! LOW AIRSPEED - LOWER NOSE !!" : snap.status_msg);
 
         bool alert = pl.stalled || crit_fuel ||
@@ -1578,14 +1550,14 @@ void GL33Backend::render(const SimSnapshot& snap,
         // AI airshow wingmen blips
         for (u32 i = 1; i < snap.plane_count; ++i) {
             f32 ax = rcx + snap.planes[i].x * rscale;
-            f32 ay = rcy + snap.planes[i].y * rscale;
+            f32 ay = rcy - snap.planes[i].y * rscale; // screen Y down, sim +Y North
             hud_circle(ax, ay, 2.4f, 1.0f, 0.68f, 0.30f, 0.9f);
         }
 
         f32 pbx = rcx + sx * rscale;
-        f32 pby = rcy + sy * rscale;
+        f32 pby = rcy - sy * rscale;
         hud_circle(pbx, pby, 3.5f, 0.35f, 1.0f, 0.50f, 1.0f);
-        hud_line(pbx, pby, pbx + std::cos(yaw) * 12.0f, pby + std::sin(yaw) * 12.0f, 2.0f, 0.35f, 1.0f, 0.50f, 1.0f);
+        hud_line(pbx, pby, pbx + std::cos(yaw) * 12.0f, pby - std::sin(yaw) * 12.0f, 2.0f, 0.35f, 1.0f, 0.50f, 1.0f);
     }
 
     gl_.UseProgram(prog_2d_);

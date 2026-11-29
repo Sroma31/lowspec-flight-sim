@@ -14,7 +14,8 @@ void print_usage(const char* exe) {
         "Usage: %s [options]\n"
         "  --width <px>     Window width in pixels (default: 1280)\n"
         "  --height <px>    Window height in pixels (default: 720)\n"
-        "  --sw             Force CPU software renderer fallback\n"
+        "  --backend=<gl|sw> Renderer: OpenGL 3.3 (default, auto-fallback) or CPU software\n"
+        "  --sw             Same as --backend=sw\n"
         "  --headless [N]   Run N headless simulation/render frames (default: 300) and exit\n"
         "  --help           Show this help message\n\n"
         "Flight Controls:\n"
@@ -41,16 +42,24 @@ int run_headless_benchmark(i32 width, i32 height, i32 frames) {
     host.mutable_inputs().throttle_delta = 1.0f;
 
     const f64 fixed_dt = 1.0 / 60.0;
+    i32 rotate_frame = -1;
     for (i32 i = 0; i < frames; ++i) {
-        if (i == 120) {
+        // Rotate once takeoff speed is reached, hold for 1.5 s, then release
+        if (rotate_frame < 0 && host.world().planes.airspeed[0] >= 27.0f) {
+            rotate_frame = i;
             host.mutable_inputs().pitch_cmd = 0.45f;
-        } else if (i == 210) {
+        } else if (rotate_frame >= 0 && i == rotate_frame + 90) {
             host.mutable_inputs().pitch_cmd = 0.0f;
         }
         host.tick_frame(fixed_dt);
     }
 
+    const SimWorld& w = host.world();
     std::printf("Headless run complete: %d frames @ %dx%d\n", frames, width, height);
+    std::printf("  last frame: sim %.3f ms, CPU raster %.2f ms\n",
+                host.telemetry().last_sim_ms, host.telemetry().last_render_ms);
+    std::printf("  player: x=%.1f z=%.1f m, airspeed %.1f m/s, score %u, tricks %u\n",
+                w.planes.x[0], w.planes.z[0], w.planes.airspeed[0], w.score, w.tricks_completed);
     return 0;
 }
 
@@ -67,8 +76,11 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
             print_usage(argv[0]);
             return 0;
-        } else if (std::strcmp(argv[i], "--sw") == 0 || std::strcmp(argv[i], "--software") == 0) {
+        } else if (std::strcmp(argv[i], "--sw") == 0 || std::strcmp(argv[i], "--software") == 0 ||
+                   std::strcmp(argv[i], "--backend=sw") == 0) {
             force_sw = true;
+        } else if (std::strcmp(argv[i], "--backend=gl") == 0) {
+            force_sw = false;
         } else if (std::strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
             i32 v = static_cast<i32>(std::atoi(argv[++i]));
             if (v >= 320 && v <= 7680) width = v;
@@ -81,6 +93,9 @@ int main(int argc, char** argv) {
                 i32 f = static_cast<i32>(std::atoi(argv[++i]));
                 if (f > 0) headless_frames = f;
             }
+        } else {
+            std::fprintf(stderr, "Unknown option: %s (see --help)\n", argv[i]);
+            return 2;
         }
     }
 

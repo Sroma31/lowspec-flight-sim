@@ -3,7 +3,6 @@
 #include "../core/types.hpp"
 
 constexpr u32 MAX_PLANES = 8;
-constexpr u32 MAX_OBSTACLES = 16;
 constexpr u32 MAX_CLOUDS = 24;
 
 // Structure-of-Arrays (SoA) entity tables for cache-linear simulation ticks
@@ -41,29 +40,6 @@ struct PlaneSoA {
     SIMD_ALIGN u8 stalled[MAX_PLANES] = {};
     SIMD_ALIGN u8 active[MAX_PLANES] = {};
     SIMD_ALIGN f32 ground_h[MAX_PLANES] = {}; // cached terrain height, updated each physics tick
-};
-
-enum class ObstacleType : u8 {
-    Ring = 0,
-    Arch,
-    KnifeEdgeGate,
-    SlalomPylon,
-    HangarTunnel
-};
-
-struct ObstacleSoA {
-    u32 count = 0;
-    SIMD_ALIGN f32 x[MAX_OBSTACLES] = {};
-    SIMD_ALIGN f32 y[MAX_OBSTACLES] = {};
-    SIMD_ALIGN f32 z[MAX_OBSTACLES] = {};        // Pass-through / collision center height
-    SIMD_ALIGN f32 ground_z[MAX_OBSTACLES] = {}; // Terrain/water anchor height at (x, y)
-    SIMD_ALIGN f32 yaw[MAX_OBSTACLES] = {};
-    SIMD_ALIGN f32 target_roll[MAX_OBSTACLES] = {};
-    SIMD_ALIGN f32 radius[MAX_OBSTACLES] = {};
-    SIMD_ALIGN f32 height[MAX_OBSTACLES] = {};
-    SIMD_ALIGN u8  type[MAX_OBSTACLES] = {};
-    SIMD_ALIGN u8  passed[MAX_OBSTACLES] = {};
-    SIMD_ALIGN u8  is_next[MAX_OBSTACLES] = {};
 };
 
 struct CloudSoA {

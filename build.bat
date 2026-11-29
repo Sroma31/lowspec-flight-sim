@@ -15,4 +15,4 @@ if %ERRORLEVEL% NEQ 0 (
     echo Build failed!
     exit /b 1
 )
-echo Done! Run lowspec_sim.exe (or lowspec_sim.exe --backend=sw for CPU mode)
+echo Done! Run lowspec_sim.exe (or lowspec_sim.exe --sw for CPU mode)

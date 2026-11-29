@@ -13,16 +13,6 @@ struct RenderPlane {
     u8 is_player, on_ground, stalled;
 };
 
-struct RenderObstacle {
-    f32 x, y, z;
-    f32 ground_z;
-    f32 yaw, target_roll;
-    f32 radius, height;
-    u8 type;
-    u8 passed;
-    u8 is_next;
-};
-
 struct RenderCloud {
     f32 prev_x, prev_y;
     f32 x, y, z, scale;
@@ -32,18 +22,15 @@ struct SimSnapshot {
     u64 tick = 0;
     f32 last_frame_dt = 0.0166667f;
     u32 plane_count = 0;
-    u32 obstacle_count = 0;
     u32 cloud_count = 0;
 
     RenderPlane planes[MAX_PLANES] = {};
-    RenderObstacle obstacles[MAX_OBSTACLES] = {};
     RenderCloud clouds[MAX_CLOUDS] = {};
 
     f32 wind_x = 0.0f;
     f32 wind_y = 0.0f;
     u32 score = 0;
-    u32 current_gate_idx = 0;
-    u32 gates_cleared = 0;
+    u32 tricks_completed = 0;
     u32 combo_multiplier = 1;
     f32 combo_timer = 0.0f;
     char stunt_callout[32] = {};

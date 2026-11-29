@@ -47,11 +47,7 @@ private:
     void build_prop_disc_mesh();
     void build_wing_trail_mesh();
     void build_shadow_mesh();
-    void build_ring_mesh();
     void build_cloud_mesh();
-    void build_arch_mesh();
-    void build_pylon_mesh();
-    void build_knife_gate_mesh();
 
     void draw_mesh(const MeshGL& m, const f32* model_mat4,
                    f32 tint_r = 1.0f, f32 tint_g = 1.0f, f32 tint_b = 1.0f,
@@ -114,11 +110,7 @@ private:
     MeshGL mesh_prop_disc_;
     MeshGL mesh_wing_trail_;
     MeshGL mesh_shadow_;
-    MeshGL mesh_ring_;
     MeshGL mesh_cloud_;
-    MeshGL mesh_arch_;
-    MeshGL mesh_pylon_;
-    MeshGL mesh_knife_gate_;
 
     std::vector<Vertex2D> hud_tris_;
     std::vector<Vertex2D> hud_lines_;

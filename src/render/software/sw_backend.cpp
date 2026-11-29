@@ -150,9 +150,10 @@ bool SwBackend::project_point_3d(f32 wx, f32 wy, f32 wz,
     f32 dx = wx - cam_x;
     f32 dy = wy - cam_y;
 
-    // Transform into camera space (forward = +X, right = +Y)
+    // Transform into camera space. Sim world is right-handed (+X East, +Y North),
+    // so the camera's right vector for heading yaw is (sin_y, -cos_y).
     f32 forward = dx * cos_y + dy * sin_y;
-    f32 right   = -dx * sin_y + dy * cos_y;
+    f32 right   = dx * sin_y - dy * cos_y;
     if (forward <= 6.0f) return false;
 
     f32 inv_z = focal / forward;
@@ -189,9 +190,9 @@ void SwBackend::render(const SimSnapshot& snap,
         px = lerpf(pl.prev_x, pl.x, alpha);
         py = lerpf(pl.prev_y, pl.y, alpha);
         pz = lerpf(pl.prev_z, pl.z, alpha);
-        yaw = pl.yaw;
-        pitch = pl.pitch;
-        roll = pl.roll;
+        yaw = lerp_angle(pl.prev_yaw, pl.yaw, alpha);
+        pitch = lerpf(pl.prev_pitch, pl.pitch, alpha);
+        roll = lerp_angle(pl.prev_roll, pl.roll, alpha);
         airspeed = pl.airspeed;
         throttle = pl.throttle;
         flaps = pl.flaps;
@@ -208,8 +209,9 @@ void SwBackend::render(const SimSnapshot& snap,
     f32 cam_z = std::max(7.5f, pz + 9.5f - std::sin(pitch) * 10.0f);
 
     f32 cam_roll = roll * 0.55f; // Subtle camera bank for strong spatial feel
-    f32 cos_r = std::cos(-cam_roll);
-    f32 sin_r = std::sin(-cam_roll);
+    // Same rotation sense as the horizon / terrain columns below
+    f32 cos_r = std::cos(cam_roll);
+    f32 sin_r = std::sin(cam_roll);
 
     f32 focal = static_cast<f32>(width_) * 0.62f;
     f32 horizon_y = static_cast<f32>(height_) * 0.43f + std::sin(pitch) * focal * 0.72f;
@@ -267,8 +269,8 @@ void SwBackend::render(const SimSnapshot& snap,
         while (dist < 2300.0f && y_top > 0) {
             // Un-roll screen column direction into camera plane
             f32 right_norm = (screen_dx * cos_cr) / focal;
-            f32 ray_x = cos_y - sin_y * right_norm;
-            f32 ray_y = sin_y + cos_y * right_norm;
+            f32 ray_x = cos_y + sin_y * right_norm;
+            f32 ray_y = sin_y - cos_y * right_norm;
 
             f32 wx = cam_x + ray_x * dist;
             f32 wy = cam_y + ray_y * dist;
@@ -312,40 +314,7 @@ void SwBackend::render(const SimSnapshot& snap,
         }
     }
 
-    // 4. Render 3D Perspective Stunt Circuit Obstacles & Ground Pylons
-    for (u32 i = 0; i < snap.obstacle_count; ++i) {
-        const RenderObstacle& ob = snap.obstacles[i];
-        if (static_cast<ObstacleType>(ob.type) == ObstacleType::HangarTunnel && !ob.is_next) continue;
-        i32 rx, ry, gx, gy;
-        f32 depth, gdepth;
-        if (!project_point_3d(ob.x, ob.y, ob.z,
-                              cam_x, cam_y, cam_z, cos_y, sin_y, cos_r, sin_r,
-                              horizon_y, focal, rx, ry, depth)) {
-            continue;
-        }
-        if (depth > 2100.0f) continue;
-
-        i32 rad_px = static_cast<i32>((ob.radius * focal) / depth);
-        if (rad_px < 4) rad_px = 4;
-        if (rad_px > 260) rad_px = 260;
-
-        u32 col = ob.is_next ? pack_argb(255, 255, 215, 40)
-                : (ob.passed ? pack_argb(255, 75, 235, 120)
-                             : pack_argb(255, 80, 205, 255));
-
-        if (project_point_3d(ob.x, ob.y, sample_terrain_height(ob.x, ob.y),
-                             cam_x, cam_y, cam_z, cos_y, sin_y, cos_r, sin_r,
-                             horizon_y, focal, gx, gy, gdepth)) {
-            draw_line(gx, gy, rx, ry, pack_argb(255, 190, 205, 220));
-        }
-
-        draw_ellipse_ring(rx, ry, rad_px, rad_px, col);
-        if (rad_px > 10) {
-            draw_ellipse_ring(rx, ry, rad_px - 2, rad_px - 2, col);
-        }
-    }
-
-    // 5. Render AI Patrol Aircraft in 3D Perspective
+    // 4. Render AI Patrol Aircraft in 3D Perspective
     for (u32 i = 1; i < snap.plane_count; ++i) {
         const RenderPlane& ai = snap.planes[i];
         f32 ax = lerpf(ai.prev_x, ai.x, alpha);
@@ -404,7 +373,9 @@ void SwBackend::render(const SimSnapshot& snap,
         i32 plane_cx = width_ / 2;
         i32 plane_cy = static_cast<i32>(height_ * 0.69f) - static_cast<i32>(std::sin(pitch) * 28.0f);
         f32 effective_throttle = (fuel > 0.001f) ? throttle : 0.0f;
-        draw_player_aircraft(plane_cx, plane_cy, roll * 0.65f, pitch,
+        // Sim roll is negative for a right bank; on screen (Y down) a right-wing-down
+        // bank is a clockwise (positive) rotation, hence the sign flip.
+        draw_player_aircraft(plane_cx, plane_cy, -roll * 0.65f, pitch,
                              effective_throttle, airspeed, flaps, stalled);
     }
 
@@ -416,37 +387,13 @@ void SwBackend::render(const SimSnapshot& snap,
     draw_line(hud_cx + 8, hud_cy, hud_cx + 24, hud_cy, reticle_col);
     draw_line(hud_cx, hud_cy - 12, hud_cx, hud_cy - 4, reticle_col);
 
-    // Roll / Bank Alignment Indicator for Knife-Edge Stunt Gates
-    if (snap.obstacle_count > 0 && snap.current_gate_idx < snap.obstacle_count) {
-        const RenderObstacle& next_ob = snap.obstacles[snap.current_gate_idx];
-        if (static_cast<ObstacleType>(next_ob.type) == ObstacleType::KnifeEdgeGate && snap.plane_count > 0) {
-            f32 dx = next_ob.x - px, dy = next_ob.y - py, dz = next_ob.z - pz;
-            f32 dist_gate = std::sqrt(dx * dx + dy * dy + dz * dz);
-            if (dist_gate < 850.0f) {
-                f32 player_roll = snap.planes[0].roll;
-                f32 target_r = next_ob.target_roll;
-                f32 roll_diff = std::fabs(wrap_angle(player_roll - target_r));
-                bool aligned = (roll_diff <= (22.0f * PI_F / 180.0f));
-                u32 align_col = aligned ? pack_argb(255, 60, 245, 110) : pack_argb(255, 255, 185, 45);
-
-                f32 c_rot = std::cos(-target_r);
-                f32 s_rot = std::sin(-target_r);
-                draw_line(hud_cx - static_cast<i32>(42.0f * c_rot), hud_cy - static_cast<i32>(42.0f * s_rot),
-                          hud_cx - static_cast<i32>(24.0f * c_rot), hud_cy - static_cast<i32>(24.0f * s_rot), align_col);
-                draw_line(hud_cx + static_cast<i32>(24.0f * c_rot), hud_cy + static_cast<i32>(24.0f * s_rot),
-                          hud_cx + static_cast<i32>(42.0f * c_rot), hud_cy + static_cast<i32>(42.0f * s_rot), align_col);
-                draw_text(hud_cx - 44, hud_cy - 30, aligned ? "BANK ALIGNED: 2X" : "ALIGN WINGS", align_col, 1);
-            }
-        }
-    }
-
     // 9. Glass-Cockpit HUD (Top-Left, with Fuel Gauge & Mode Indicator)
     fill_rect(10, 10, 365, 142, pack_argb(255, 10, 18, 30), 195);
     draw_rect_outline(10, 10, 365, 142, pack_argb(255, 70, 145, 215));
 
     if (snap.plane_count > 0) {
         const RenderPlane& pl = snap.planes[0];
-        i32 hdg = static_cast<i32>((pl.yaw * 180.0f / PI_F) + 360.0f) % 360;
+        i32 hdg = static_cast<i32>(compass_heading_deg(yaw) + 0.5f) % 360;
         i32 fuel_pct = static_cast<i32>(fuel * 100.0f + 0.5f);
         bool low_fuel = (fuel <= 0.22f);
         bool crit_fuel = (fuel <= 0.12f);
@@ -456,7 +403,7 @@ void SwBackend::render(const SimSnapshot& snap,
                       pl.airspeed * 1.94f, pl.z, hdg);
         std::snprintf(line2, sizeof(line2), "THR:%3.0f%%   FLP:%s   TRICKS:%u  SCORE:%u",
                       pl.throttle * 100.0f, pl.flaps > 0.5f ? "15" : "00",
-                      snap.gates_cleared, snap.score);
+                      snap.tricks_completed, snap.score);
         std::snprintf(line3, sizeof(line3), "%s",
                       pl.stalled ? "!! STALL WARNING - LOWER NOSE !!" : snap.status_msg);
 
@@ -539,31 +486,28 @@ void SwBackend::render(const SimSnapshot& snap,
                   rad_cx + static_cast<i32>(230.0f * radar_scale), rad_cy,
                   pack_argb(255, 160, 170, 180));
 
-        // North refueling ramp pad marker
+        // North refueling ramp pad marker (screen Y is down, sim +Y is North)
         u32 ramp_col = (fuel < 0.25f) ? pack_argb(255, 255, 198, 45) : pack_argb(255, 80, 215, 255);
         draw_line(rad_cx - static_cast<i32>(140.0f * radar_scale),
-                  rad_cy + static_cast<i32>(56.0f * radar_scale),
+                  rad_cy - static_cast<i32>(56.0f * radar_scale),
                   rad_cx + static_cast<i32>(115.0f * radar_scale),
-                  rad_cy + static_cast<i32>(56.0f * radar_scale),
+                  rad_cy - static_cast<i32>(56.0f * radar_scale),
                   ramp_col);
 
-        // Obstacles on radar
-        for (u32 i = 0; i < snap.obstacle_count; ++i) {
-            i32 bx = rad_cx + static_cast<i32>(snap.obstacles[i].x * radar_scale);
-            i32 by = rad_cy + static_cast<i32>(snap.obstacles[i].y * radar_scale);
-            u32 bcol = snap.obstacles[i].is_next ? pack_argb(255, 255, 220, 50)
-                     : (snap.obstacles[i].passed ? pack_argb(255, 65, 225, 120)
-                                                 : pack_argb(255, 70, 195, 255));
-            fill_circle(bx, by, snap.obstacles[i].is_next ? 3 : 2, bcol);
+        // AI airshow wingmen blips
+        for (u32 i = 1; i < snap.plane_count; ++i) {
+            i32 ax = rad_cx + static_cast<i32>(snap.planes[i].x * radar_scale);
+            i32 ay = rad_cy - static_cast<i32>(snap.planes[i].y * radar_scale);
+            fill_circle(ax, ay, 2, pack_argb(255, 255, 175, 80));
         }
 
         // Player blip & heading vector on radar
         i32 pbx = rad_cx + static_cast<i32>(px * radar_scale);
-        i32 pby = rad_cy + static_cast<i32>(py * radar_scale);
+        i32 pby = rad_cy - static_cast<i32>(py * radar_scale);
         fill_circle(pbx, pby, 3, pack_argb(255, 90, 255, 130));
         draw_line(pbx, pby,
                   pbx + static_cast<i32>(std::cos(yaw) * 10.0f),
-                  pby + static_cast<i32>(std::sin(yaw) * 10.0f),
+                  pby - static_cast<i32>(std::sin(yaw) * 10.0f),
                   pack_argb(255, 90, 255, 130));
     }
 

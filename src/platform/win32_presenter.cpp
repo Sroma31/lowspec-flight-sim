@@ -35,7 +35,12 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 }
 
-void poll_win32_inputs(ControlInputs& in) {
+void poll_win32_inputs(HWND hwnd, ControlInputs& in) {
+    // GetAsyncKeyState reads the global keyboard: ignore it while another window has focus
+    if (GetForegroundWindow() != hwnd) {
+        in = ControlInputs{};
+        return;
+    }
     auto key_down = [](int vk) -> bool { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
     in.throttle_delta = (key_down('W') ? 1.0f : 0.0f) - (key_down('S') ? 1.0f : 0.0f);
     in.pitch_cmd      = (key_down(VK_DOWN) ? 1.0f : 0.0f) - (key_down(VK_UP) ? 1.0f : 0.0f);
@@ -91,7 +96,7 @@ int run_native_windowed(i32 width, i32 height, bool force_sw) {
     if (!force_sw) {
         hglrc = wglCreateContext(hdc);
         if (hglrc && wglMakeCurrent(hdc, hglrc)) {
-            // Abilita V-Sync (wglSwapIntervalEXT) per fluidità senza tearing
+            // Enable V-Sync (wglSwapIntervalEXT) for smooth, tear-free frames
             typedef BOOL (WINAPI* PFNWGLSWAPINTERVALEXTPROC)(int);
             auto wglSwapInterval = reinterpret_cast<PFNWGLSWAPINTERVALEXTPROC>(
                 reinterpret_cast<void*>(wglGetProcAddress("wglSwapIntervalEXT")));
@@ -107,6 +112,7 @@ int run_native_windowed(i32 width, i32 height, bool force_sw) {
         if (hglrc) { wglMakeCurrent(nullptr, nullptr); wglDeleteContext(hglrc); hglrc = nullptr; }
         sw_backend.init(width, height);
         active_backend = &sw_backend;
+        SetWindowTextA(hwnd, "Flight Simulator (CPU Software Renderer)");
     }
 
     AppHost host;
@@ -130,7 +136,7 @@ int run_native_windowed(i32 width, i32 height, bool force_sw) {
         f64 dt = static_cast<f64>(curr_t.QuadPart - prev_t.QuadPart) / static_cast<f64>(freq.QuadPart);
         prev_t = curr_t;
 
-        poll_win32_inputs(host.mutable_inputs());
+        poll_win32_inputs(hwnd, host.mutable_inputs());
         host.tick_frame(dt);
 
         if (active_backend == &gl_backend) {

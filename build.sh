@@ -11,4 +11,4 @@ g++ -O3 -std=c++17 -Isrc \
     src/platform/x11_presenter.cpp \
     -o lowspec_sim -lGL -lX11 -lm
 
-echo "Done! Run ./lowspec_sim (or ./lowspec_sim --backend=sw for CPU mode)"
+echo "Done! Run ./lowspec_sim (or ./lowspec_sim --sw for CPU mode)"

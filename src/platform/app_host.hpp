@@ -30,7 +30,6 @@ public:
         while (sim_clock_.step_ready()) {
             world_.step(sim_clock_.fixed_dt_f32());
         }
-        world_.sim_buffer.back_buffer().last_frame_dt = static_cast<f32>(frame_dt_sec);
         auto t1 = clock::now();
 
         if (backend_) {

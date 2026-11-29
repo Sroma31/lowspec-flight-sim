@@ -35,6 +35,16 @@ inline f32 lerp_angle(f32 a, f32 b, f32 t) {
     return wrap_angle(a + wrap_angle(b - a) * t);
 }
 
+// Converts a sim yaw (math angle: 0 = +X East, counter-clockwise positive)
+// into an aviation compass heading in degrees [0, 360): 0 = North, 90 = East.
+inline f32 compass_heading_deg(f32 yaw_rad) {
+    f32 deg = 90.0f - yaw_rad * (180.0f / PI_F);
+    deg = std::fmod(deg, 360.0f);
+    if (deg < 0.0f) deg += 360.0f;
+    if (deg >= 359.5f) deg = 0.0f; // avoid printing "360"
+    return deg;
+}
+
 // Frame-rate-independent exponential smoothing (lambda = responsiveness in 1/s)
 inline f32 exp_smooth(f32 current, f32 target, f32 lambda, f32 dt) {
     f32 clamped_dt = clampf(dt, 0.0f, 0.25f);
