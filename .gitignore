@@ -1,0 +1,17 @@
+# Build outputs (CMake / Visual Studio / build scripts)
+build/
+build-*/
+out/
+*.exe
+*.obj
+*.o
+*.lib
+*.pdb
+*.ilk
+/lowspec_sim
+/sim_tests
+
+# IDE
+.vs/
+.vscode/
+*.user
